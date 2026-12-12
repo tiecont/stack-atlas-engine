@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"slices"
 	"strconv"
@@ -11,10 +12,13 @@ import (
 )
 
 const (
-	LogLevelEnv              = "ENGINE_LOG_LEVEL"
-	ShutdownTimeoutEnv       = "ENGINE_SHUTDOWN_TIMEOUT"
-	IdempotencyMaxEntriesEnv = "ENGINE_IDEMPOTENCY_MAX_ENTRIES"
-	IdempotencyTTLEnv        = "ENGINE_IDEMPOTENCY_TTL"
+	LogLevelEnv                 = "ENGINE_LOG_LEVEL"
+	ShutdownTimeoutEnv          = "ENGINE_SHUTDOWN_TIMEOUT"
+	IdempotencyMaxEntriesEnv    = "ENGINE_IDEMPOTENCY_MAX_ENTRIES"
+	IdempotencyTTLEnv           = "ENGINE_IDEMPOTENCY_TTL"
+	MetricsAddrEnv              = "ENGINE_METRICS_ADDR"
+	SandboxAllowHostFallbackEnv = "ENGINE_SANDBOX_ALLOW_HOST_FALLBACK"
+	SandboxStdlibCacheDirEnv    = "ENGINE_SANDBOX_STDLIB_CACHE_DIR"
 )
 
 const (
@@ -27,11 +31,14 @@ const (
 )
 
 type Config struct {
-	LogLevel              slog.Level
-	ShutdownTimeout       time.Duration
-	IdempotencyMaxEntries int
-	IdempotencyTTL        time.Duration
-	Kafka                 KafkaConfig
+	LogLevel                 slog.Level
+	ShutdownTimeout          time.Duration
+	IdempotencyMaxEntries    int
+	IdempotencyTTL           time.Duration
+	MetricsAddr              string
+	SandboxAllowHostFallback bool
+	SandboxStdlibCacheDir    string
+	Kafka                    KafkaConfig
 }
 
 type KafkaConfig struct {
@@ -100,16 +107,28 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	metricsAddr, err := parseOptionalListenAddr(lookup, MetricsAddrEnv)
+	if err != nil {
+		return Config{}, err
+	}
+	allowHostFallback, err := parseOptionalBool(lookup, SandboxAllowHostFallbackEnv, false)
+	if err != nil {
+		return Config{}, err
+	}
+	stdlibCacheDir := envValue(lookup, SandboxStdlibCacheDirEnv)
 	kafkaConfig, err := loadKafkaConfig(lookup)
 	if err != nil {
 		return Config{}, err
 	}
 	return Config{
-		LogLevel:              level,
-		ShutdownTimeout:       shutdownTimeout,
-		IdempotencyMaxEntries: idempotencyMaxEntries,
-		IdempotencyTTL:        idempotencyTTL,
-		Kafka:                 kafkaConfig,
+		LogLevel:                 level,
+		ShutdownTimeout:          shutdownTimeout,
+		IdempotencyMaxEntries:    idempotencyMaxEntries,
+		IdempotencyTTL:           idempotencyTTL,
+		MetricsAddr:              metricsAddr,
+		SandboxAllowHostFallback: allowHostFallback,
+		SandboxStdlibCacheDir:    stdlibCacheDir,
+		Kafka:                    kafkaConfig,
 	}, nil
 }
 
@@ -168,6 +187,35 @@ func parsePositiveInt(lookup func(string) (string, bool), key string, defaultVal
 func envValue(lookup func(string) (string, bool), key string) string {
 	value, _ := lookup(key)
 	return strings.TrimSpace(value)
+}
+
+func parseOptionalListenAddr(lookup func(string) (string, bool), key string) (string, error) {
+	value, ok := lookup(key)
+	if !ok || strings.TrimSpace(value) == "" {
+		return "", nil
+	}
+	addr := strings.TrimSpace(value)
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s %q: %w", key, value, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return "", fmt.Errorf("invalid %s %q: port must be 0..65535", key, value)
+	}
+	return addr, nil
+}
+
+func parseOptionalBool(lookup func(string) (string, bool), key string, defaultVal bool) (bool, error) {
+	value, ok := lookup(key)
+	if !ok || strings.TrimSpace(value) == "" {
+		return defaultVal, nil
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		return false, fmt.Errorf("invalid %s %q: want a boolean", key, value)
+	}
+	return parsed, nil
 }
 
 func parseLogLevel(value string) (slog.Level, error) {

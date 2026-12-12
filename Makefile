@@ -1,4 +1,4 @@
-.PHONY: run fmt fmt-check test test-race vet build module-check check check-ci
+.PHONY: run fmt fmt-check test test-race vet build module-check hygiene check check-ci
 
 run:
 	go run ./cmd/worker
@@ -28,6 +28,9 @@ module-check:
 		echo 'Engine may not depend on the API or Web Go modules.'; exit 1; \
 	fi
 
+hygiene:
+	bash scripts/verify-repo-hygiene.sh
+
 check: fmt-check test test-race vet build module-check
 
-check-ci: check
+check-ci: hygiene check
