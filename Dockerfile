@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM golang:1.23-alpine AS builder
+FROM golang:1.27.5-alpine AS builder
 
 WORKDIR /src
 
@@ -15,14 +15,14 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/worker 
 # Pre-warm an immutable Go stdlib GOCACHE (CGO_ENABLED=0, GOPROXY=off) so
 # sandboxed learner jobs do not recompile stdlib packages on every execution.
 RUN mkdir -p /tmp/warm /opt/stack-atlas/go-stdlib-cache && \
-    printf 'module stackatlas.local/warmup\n\ngo 1.23\n' > /tmp/warm/go.mod && \
+    printf 'module stackatlas.local/warmup\n\ngo 1.27.5\n' > /tmp/warm/go.mod && \
     printf 'package warmup\nimport (\n\t_ "bufio"\n\t_ "bytes"\n\t_ "context"\n\t_ "encoding/json"\n\t_ "errors"\n\t_ "fmt"\n\t_ "io"\n\t_ "math"\n\t_ "net"\n\t_ "os"\n\t_ "os/exec"\n\t_ "reflect"\n\t_ "regexp"\n\t_ "slices"\n\t_ "sort"\n\t_ "strconv"\n\t_ "strings"\n\t_ "sync"\n\t"testing"\n\t_ "time"\n\t_ "unicode/utf8"\n)\nfunc TestWarmup(t *testing.T) {}\n' > /tmp/warm/warmup_test.go && \
     cd /tmp/warm && \
     CGO_ENABLED=0 GOPROXY=off GOSUMDB=off GOCACHE=/opt/stack-atlas/go-stdlib-cache GOTMPDIR=/tmp/warm \
     go test -c -o /tmp/warm/warmup.test . && \
     rm -rf /tmp/warm
 
-FROM golang:1.23-alpine AS runtime
+FROM golang:1.27.5-alpine AS runtime
 
 RUN addgroup -g 10001 -S engine && \
     adduser -u 10001 -S -G engine -H -s /sbin/nologin engine && \
