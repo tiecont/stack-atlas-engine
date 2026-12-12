@@ -20,7 +20,7 @@ func main() {
 	}
 
 	logger := logging.New(cfg.LogLevel, os.Stdout)
-	worker, err := app.NewWorker(logger)
+	worker, err := app.NewConfiguredWorker(logger, cfg, nil)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "worker composition: %v\n", err)
 		os.Exit(2)

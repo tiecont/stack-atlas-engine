@@ -200,3 +200,159 @@ func TestTransportCloseClosesAllResources(t *testing.T) {
 		t.Errorf("CloseIdleConnections calls = %d, want 1", closer.calls)
 	}
 }
+
+type blockingRunner struct {
+	started chan struct{}
+	release chan struct{}
+	result  execution.Result
+}
+
+func (r *blockingRunner) Run(ctx context.Context, _ execution.Job) (execution.Result, error) {
+	close(r.started)
+	select {
+	case <-r.release:
+		return r.result, nil
+	case <-ctx.Done():
+		return execution.Result{}, ctx.Err()
+	}
+}
+
+func TestTransportRunDrainsActiveJobOnShutdownWithinTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reader := &fakeReader{
+		message: kafkago.Message{
+			Topic:     "requests",
+			Partition: 0,
+			Offset:    1,
+			Key:       []byte("sub-1"),
+			Value:     []byte("request"),
+		},
+	}
+	resultWriter := &fakeWriter{}
+	transport := &Transport{
+		reader:           reader,
+		resultWriter:     resultWriter,
+		quarantineWriter: &fakeWriter{},
+		quarantineCodec:  testQuarantineEncoder{},
+		backoff:          time.Millisecond,
+		shutdownTimeout:  500 * time.Millisecond,
+		connections:      &fakeIdleCloser{},
+	}
+
+	services := validServices()
+	runner := &blockingRunner{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		result:  services.runResult,
+	}
+	consumer, err := NewConsumer(
+		testDecoder{services},
+		runner,
+		testEncoder{services},
+		transport,
+		transport,
+		transport,
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer() error = %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- transport.Run(ctx, consumer)
+	}()
+
+	<-runner.started
+	// Cancel intake while job is active; runner should still finish, publish, and commit.
+	cancel()
+	time.Sleep(15 * time.Millisecond)
+	close(runner.release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Transport.Run() did not exit after draining active job")
+	}
+
+	if len(resultWriter.messages) != 1 {
+		t.Errorf("published results = %d, want 1", len(resultWriter.messages))
+	}
+	if len(reader.commits) != 1 {
+		t.Errorf("commits = %d, want 1", len(reader.commits))
+	}
+	if reader.fetchCount != 1 {
+		t.Errorf("FetchMessage calls = %d, want 1 (intake stopped before second fetch)", reader.fetchCount)
+	}
+}
+
+func TestTransportRunCancelsActiveJobWhenDrainTimeoutExpires(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	reader := &fakeReader{
+		message: kafkago.Message{
+			Topic:     "requests",
+			Partition: 0,
+			Offset:    1,
+			Key:       []byte("sub-1"),
+			Value:     []byte("request"),
+		},
+	}
+	resultWriter := &fakeWriter{}
+	transport := &Transport{
+		reader:           reader,
+		resultWriter:     resultWriter,
+		quarantineWriter: &fakeWriter{},
+		quarantineCodec:  testQuarantineEncoder{},
+		backoff:          time.Millisecond,
+		shutdownTimeout:  30 * time.Millisecond,
+		connections:      &fakeIdleCloser{},
+	}
+
+	services := validServices()
+	runner := &blockingRunner{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		result:  services.runResult,
+	}
+	consumer, err := NewConsumer(
+		testDecoder{services},
+		runner,
+		testEncoder{services},
+		transport,
+		transport,
+		transport,
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer() error = %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- transport.Run(ctx, consumer)
+	}()
+
+	<-runner.started
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Transport.Run() did not exit when shutdown drain timeout expired")
+	}
+
+	if len(resultWriter.messages) != 0 {
+		t.Errorf("published results = %d, want 0", len(resultWriter.messages))
+	}
+	if len(reader.commits) != 0 {
+		t.Errorf("commits = %d, want 0", len(reader.commits))
+	}
+}

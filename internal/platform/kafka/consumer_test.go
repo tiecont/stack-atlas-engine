@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"stack-atlas-engine/internal/execution"
 )
@@ -322,5 +323,85 @@ func TestNewConsumerRejectsMissingDependency(t *testing.T) {
 	_, err := NewConsumer(nil, testRunner{services}, testEncoder{services}, testResultPublisher{services}, testQuarantinePublisher{services}, testCommitter{services})
 	if err == nil {
 		t.Fatal("NewConsumer() accepted a nil decoder")
+	}
+}
+
+func TestHandleIdempotencyDeduplicatesCompletedAndAllowsRetryAfterPublishFailure(t *testing.T) {
+	guard, err := NewIdempotencyGuard(8, time.Minute)
+	if err != nil {
+		t.Fatalf("NewIdempotencyGuard() error = %v", err)
+	}
+
+	services := validServices()
+	services.resultErr = errors.New("broker unavailable")
+	consumer, err := NewConsumer(
+		testDecoder{services},
+		testRunner{services},
+		testEncoder{services},
+		testResultPublisher{services},
+		testQuarantinePublisher{services},
+		testCommitter{services},
+		WithIdempotencyGuard(guard),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer() error = %v", err)
+	}
+
+	// Attempt 1: result publish fails -> must release in-flight lock without marking completed.
+	if err := consumer.Handle(context.Background(), testRecord()); execution.PolicyFor(err) != execution.PolicyRetry {
+		t.Fatalf("attempt 1 policy = %q, want %q", execution.PolicyFor(err), execution.PolicyRetry)
+	}
+
+	// Attempt 2: result publish succeeds, commit fails -> marked completed, returns retryable commit error.
+	services.events = nil
+	services.resultErr = nil
+	services.commitErr = errors.New("commit failed")
+	if err := consumer.Handle(context.Background(), testRecord()); execution.PolicyFor(err) != execution.PolicyRetry {
+		t.Fatalf("attempt 2 policy = %q, want %q", execution.PolicyFor(err), execution.PolicyRetry)
+	}
+	if got, want := services.events, []string{"decode", "run", "encode", "publish-result", "commit"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("attempt 2 events = %v, want %v", got, want)
+	}
+
+	// Attempt 3: redelivery after commit failure -> skips runner/publish and commits directly.
+	services.events = nil
+	services.commitErr = nil
+	if err := consumer.Handle(context.Background(), testRecord()); err != nil {
+		t.Fatalf("attempt 3 Handle() error = %v", err)
+	}
+	if got, want := services.events, []string{"decode", "commit"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("attempt 3 events = %v, want %v", got, want)
+	}
+}
+
+func TestHandleIdempotencyInFlightRejectsWithoutCommit(t *testing.T) {
+	guard, err := NewIdempotencyGuard(8, time.Minute)
+	if err != nil {
+		t.Fatalf("NewIdempotencyGuard() error = %v", err)
+	}
+	if got := guard.Acquire("sub-1"); got != AcquireProceed {
+		t.Fatalf("pre-Acquire() = %v, want AcquireProceed", got)
+	}
+
+	services := validServices()
+	consumer, err := NewConsumer(
+		testDecoder{services},
+		testRunner{services},
+		testEncoder{services},
+		testResultPublisher{services},
+		testQuarantinePublisher{services},
+		testCommitter{services},
+		WithIdempotencyGuard(guard),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer() error = %v", err)
+	}
+
+	err = consumer.Handle(context.Background(), testRecord())
+	if execution.PolicyFor(err) != execution.PolicyRetry {
+		t.Fatalf("PolicyFor(in-flight error) = %q, want %q", execution.PolicyFor(err), execution.PolicyRetry)
+	}
+	if got, want := services.events, []string{"decode"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
 	}
 }
