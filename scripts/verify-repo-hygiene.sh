@@ -2,10 +2,30 @@
 set -euo pipefail
 
 # Verify repository hygiene: block tracked build outputs, archives, secrets,
-# scratch files, and oversized blobs (> 5 MiB).
+# scratch files, and oversized blobs (> 5 MiB), and ensure .env.example defines
+# the required core ENGINE_* variables.
 readonly MAX_FILE_BYTES=$((5 * 1024 * 1024))
+readonly ENV_EXAMPLE_FILE=".env.example"
+readonly REQUIRED_ENV_KEYS=(
+  "ENGINE_LOG_LEVEL"
+  "ENGINE_SHUTDOWN_TIMEOUT"
+  "ENGINE_METRICS_ADDR"
+  "ENGINE_SANDBOX_ALLOW_HOST_FALLBACK"
+)
 
 violations=0
+
+if [[ ! -f "$ENV_EXAMPLE_FILE" ]]; then
+  echo "HYGIENE ERROR: required environment template missing: $ENV_EXAMPLE_FILE" >&2
+  violations=$((violations + 1))
+else
+  for key in "${REQUIRED_ENV_KEYS[@]}"; do
+    if ! grep -qE "^${key}=" "$ENV_EXAMPLE_FILE"; then
+      echo "HYGIENE ERROR: $ENV_EXAMPLE_FILE is missing required key: $key" >&2
+      violations=$((violations + 1))
+    fi
+  done
+fi
 
 while IFS= read -r -d '' file; do
   case "$file" in
