@@ -151,11 +151,41 @@ func TestLoadFromWorkerRuntimeSettings(t *testing.T) {
 		{key: ShutdownTimeoutEnv, val: "0s"},
 		{key: IdempotencyMaxEntriesEnv, val: "0"},
 		{key: IdempotencyTTLEnv, val: "-1m"},
+		{key: MetricsAddrEnv, val: "not-a-host-port"},
+		{key: MetricsAddrEnv, val: ":99999"},
+		{key: SandboxAllowHostFallbackEnv, val: "not-a-bool"},
 	} {
 		if _, err := LoadFrom(func(k string) (string, bool) {
 			return bad.val, k == bad.key
 		}); err == nil {
 			t.Errorf("LoadFrom(%s=%q) succeeded, want error", bad.key, bad.val)
 		}
+	}
+}
+
+func TestLoadFromObservabilityAndSandboxSettings(t *testing.T) {
+	cfg, err := LoadFrom(func(key string) (string, bool) {
+		switch key {
+		case MetricsAddrEnv:
+			return " :9090 ", true
+		case SandboxAllowHostFallbackEnv:
+			return "true", true
+		case SandboxStdlibCacheDirEnv:
+			return " /opt/stack-atlas/go-stdlib-cache ", true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadFrom() error = %v", err)
+	}
+	if cfg.MetricsAddr != ":9090" {
+		t.Errorf("MetricsAddr = %q, want :9090", cfg.MetricsAddr)
+	}
+	if !cfg.SandboxAllowHostFallback {
+		t.Errorf("SandboxAllowHostFallback = false, want true")
+	}
+	if cfg.SandboxStdlibCacheDir != "/opt/stack-atlas/go-stdlib-cache" {
+		t.Errorf("SandboxStdlibCacheDir = %q", cfg.SandboxStdlibCacheDir)
 	}
 }

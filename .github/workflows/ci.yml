@@ -25,5 +25,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify repository hygiene
+        run: bash scripts/verify-repo-hygiene.sh
+
       - name: Check formatting, tests, race safety, vet, build, and module boundary
         run: make check-ci
+
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+      - name: Build production Docker image
+        run: docker build -t stack-atlas-engine:ci-check .

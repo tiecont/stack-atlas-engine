@@ -19,6 +19,7 @@ import (
 	"stack-atlas-engine/internal/execution"
 	"stack-atlas-engine/internal/platform/config"
 	"stack-atlas-engine/internal/platform/kafka"
+	"stack-atlas-engine/internal/platform/observability"
 )
 
 type startupWriter struct {
@@ -358,6 +359,87 @@ func TestWorkerRunKafkaModeEnforcesBoundedShutdownTimeout(t *testing.T) {
 	if loop.closeCalls.Load() != 1 {
 		t.Errorf("loop.Close() calls = %d, want 1", loop.closeCalls.Load())
 	}
+}
+
+func TestWorkerObservabilityMetricsAndCleanShutdown(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	metrics := observability.NewMetrics()
+	srv, err := observability.NewServer("127.0.0.1:0", metrics, logger)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+
+	var closeCalled atomic.Bool
+	worker, err := NewWorker(
+		logger,
+		WithObservability(srv),
+		WithMetrics(metrics),
+		WithCloseHook(func() error {
+			closeCalled.Store(true)
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("NewWorker() error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		worker.Run(ctx)
+		close(done)
+	}()
+
+	// Exercise observingRunner and observingPublisher directly.
+	obsRunner := &observingRunner{inner: workerStubRunner{}, metrics: metrics}
+	if _, err := obsRunner.Run(ctx, execution.Job{
+		ExecutionID:  "exec-1",
+		SubmissionID: "sub-1",
+		Runtime:      "go",
+	}); err != nil {
+		t.Fatalf("obsRunner.Run() error = %v", err)
+	}
+
+	obsPub := &observingPublisher{
+		inner:   failingPublisher{},
+		metrics: metrics,
+	}
+	if err := obsPub.Publish(ctx, kafka.Record{}); err == nil {
+		t.Fatal("expected publish error")
+	}
+
+	var buf bytes.Buffer
+	metrics.WritePrometheus(&buf)
+	prom := buf.String()
+	for _, want := range []string{
+		`engine_executions_total{outcome="PASSED"} 1`,
+		`engine_publish_failures_total 1`,
+		`engine_active_jobs 0`,
+	} {
+		if !strings.Contains(prom, want) {
+			t.Errorf("metrics missing %q:\n%s", want, prom)
+		}
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not exit cleanly on cancel")
+	}
+	if !closeCalled.Load() {
+		t.Error("expected close hook to run on worker shutdown")
+	}
+}
+
+type failingPublisher struct{}
+
+func (failingPublisher) Publish(context.Context, kafka.Record) error {
+	return errors.New("publish failed")
+}
+
+func (failingPublisher) PublishInvalid(context.Context, kafka.Record, error) error {
+	return errors.New("quarantine failed")
 }
 
 var _ io.Writer = (*startupWriter)(nil)
