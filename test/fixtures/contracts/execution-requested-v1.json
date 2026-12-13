@@ -1,0 +1,44 @@
+{
+  "event_id": "11111111-2222-4333-8444-555555555551",
+  "event_type": "execution.requested.v1",
+  "schema_version": 1,
+  "occurred_at": "2026-12-12T14:00:00.000Z",
+  "correlation_id": "99999999-aaaa-4bbb-8ccc-dddddddddddd",
+  "causation_id": "88888888-aaaa-4bbb-8ccc-dddddddddddd",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "producer": "stack-atlas-api",
+  "data": {
+    "submission_id": "22222222-3333-4444-8555-666666666661",
+    "execution_id": "33333333-4444-4555-8666-777777777771",
+    "exercise_id": "go-two-sum",
+    "exercise_version": "1.0.0",
+    "runtime": "go",
+    "source_files": [
+      {
+        "path": "go.mod",
+        "content": "module stackatlas.local/exercise\n\ngo 1.22\n"
+      },
+      {
+        "path": "solution.go",
+        "content": "package exercise\n\nfunc TwoSum(nums []int, target int) []int {\n\tseen := make(map[int]int, len(nums))\n\tfor idx, num := range nums {\n\t\tif prev, ok := seen[target-num]; ok {\n\t\t\treturn []int{prev, idx}\n\t\t}\n\t\tseen[num] = idx\n\t}\n\treturn nil\n}\n"
+      }
+    ],
+    "grader_spec": {
+      "mode": "go_test",
+      "entry_package": ".",
+      "test_files": [
+        {
+          "path": "solution_test.go",
+          "content": "package exercise\n\nimport (\n\t\"reflect\"\n\t\"testing\"\n)\n\nfunc TestTwoSum(t *testing.T) {\n\tgot := TwoSum([]int{2, 7, 11, 15}, 9)\n\twant := []int{0, 1}\n\tif !reflect.DeepEqual(got, want) {\n\t\tt.Fatalf(\"got %v, want %v\", got, want)\n\t}\n}\n"
+        }
+      ]
+    },
+    "limits": {
+      "timeout_ms": 5000,
+      "memory_mb": 256,
+      "cpu_millicores": 500,
+      "pids_limit": 32,
+      "max_output_bytes": 65536
+    }
+  }
+}

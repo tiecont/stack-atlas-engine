@@ -5,11 +5,17 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const LogLevelEnv = "ENGINE_LOG_LEVEL"
+const (
+	LogLevelEnv              = "ENGINE_LOG_LEVEL"
+	ShutdownTimeoutEnv       = "ENGINE_SHUTDOWN_TIMEOUT"
+	IdempotencyMaxEntriesEnv = "ENGINE_IDEMPOTENCY_MAX_ENTRIES"
+	IdempotencyTTLEnv        = "ENGINE_IDEMPOTENCY_TTL"
+)
 
 const (
 	KafkaBrokersEnv         = "ENGINE_KAFKA_BROKERS"
@@ -21,8 +27,11 @@ const (
 )
 
 type Config struct {
-	LogLevel slog.Level
-	Kafka    KafkaConfig
+	LogLevel              slog.Level
+	ShutdownTimeout       time.Duration
+	IdempotencyMaxEntries int
+	IdempotencyTTL        time.Duration
+	Kafka                 KafkaConfig
 }
 
 type KafkaConfig struct {
@@ -32,6 +41,10 @@ type KafkaConfig struct {
 	ResultTopic     string
 	QuarantineTopic string
 	RetryBackoff    time.Duration
+}
+
+func (c KafkaConfig) Enabled() bool {
+	return len(c.Brokers) > 0
 }
 
 func (c KafkaConfig) Validate() error {
@@ -75,11 +88,29 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	shutdownTimeout, err := parsePositiveDuration(lookup, ShutdownTimeoutEnv, 10*time.Second)
+	if err != nil {
+		return Config{}, err
+	}
+	idempotencyMaxEntries, err := parsePositiveInt(lookup, IdempotencyMaxEntriesEnv, 1024)
+	if err != nil {
+		return Config{}, err
+	}
+	idempotencyTTL, err := parsePositiveDuration(lookup, IdempotencyTTLEnv, 15*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
 	kafkaConfig, err := loadKafkaConfig(lookup)
 	if err != nil {
 		return Config{}, err
 	}
-	return Config{LogLevel: level, Kafka: kafkaConfig}, nil
+	return Config{
+		LogLevel:              level,
+		ShutdownTimeout:       shutdownTimeout,
+		IdempotencyMaxEntries: idempotencyMaxEntries,
+		IdempotencyTTL:        idempotencyTTL,
+		Kafka:                 kafkaConfig,
+	}, nil
 }
 
 func loadKafkaConfig(lookup func(string) (string, bool)) (KafkaConfig, error) {
@@ -95,13 +126,9 @@ func loadKafkaConfig(lookup func(string) (string, bool)) (KafkaConfig, error) {
 		}
 	}
 
-	backoff := 250 * time.Millisecond
-	if value, ok := lookup(KafkaRetryBackoffEnv); ok && strings.TrimSpace(value) != "" {
-		parsed, err := time.ParseDuration(strings.TrimSpace(value))
-		if err != nil || parsed <= 0 {
-			return KafkaConfig{}, fmt.Errorf("invalid %s %q: want a positive duration", KafkaRetryBackoffEnv, value)
-		}
-		backoff = parsed
+	backoff, err := parsePositiveDuration(lookup, KafkaRetryBackoffEnv, 250*time.Millisecond)
+	if err != nil {
+		return KafkaConfig{}, err
 	}
 
 	return KafkaConfig{
@@ -112,6 +139,30 @@ func loadKafkaConfig(lookup func(string) (string, bool)) (KafkaConfig, error) {
 		QuarantineTopic: envValue(lookup, KafkaQuarantineTopicEnv),
 		RetryBackoff:    backoff,
 	}, nil
+}
+
+func parsePositiveDuration(lookup func(string) (string, bool), key string, defaultVal time.Duration) (time.Duration, error) {
+	value, ok := lookup(key)
+	if !ok || strings.TrimSpace(value) == "" {
+		return defaultVal, nil
+	}
+	parsed, err := time.ParseDuration(strings.TrimSpace(value))
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: want a positive duration", key, value)
+	}
+	return parsed, nil
+}
+
+func parsePositiveInt(lookup func(string) (string, bool), key string, defaultVal int) (int, error) {
+	value, ok := lookup(key)
+	if !ok || strings.TrimSpace(value) == "" {
+		return defaultVal, nil
+	}
+	parsed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || parsed <= 0 {
+		return 0, fmt.Errorf("invalid %s %q: want a positive integer", key, value)
+	}
+	return parsed, nil
 }
 
 func envValue(lookup func(string) (string, bool), key string) string {

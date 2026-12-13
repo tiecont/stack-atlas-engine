@@ -114,3 +114,48 @@ func TestLoadFromRejectsNilLookup(t *testing.T) {
 		t.Fatal("LoadFrom(nil) succeeded, want an error")
 	}
 }
+
+func TestLoadFromWorkerRuntimeSettings(t *testing.T) {
+	cfg, err := LoadFrom(func(key string) (string, bool) {
+		switch key {
+		case ShutdownTimeoutEnv:
+			return "5s", true
+		case IdempotencyMaxEntriesEnv:
+			return "2048", true
+		case IdempotencyTTLEnv:
+			return "30m", true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatalf("LoadFrom() error = %v", err)
+	}
+	if cfg.ShutdownTimeout != 5*time.Second {
+		t.Errorf("ShutdownTimeout = %v, want 5s", cfg.ShutdownTimeout)
+	}
+	if cfg.IdempotencyMaxEntries != 2048 {
+		t.Errorf("IdempotencyMaxEntries = %d, want 2048", cfg.IdempotencyMaxEntries)
+	}
+	if cfg.IdempotencyTTL != 30*time.Minute {
+		t.Errorf("IdempotencyTTL = %v, want 30m", cfg.IdempotencyTTL)
+	}
+	if cfg.Kafka.Enabled() {
+		t.Errorf("Kafka.Enabled() = true when brokers unset")
+	}
+
+	for _, bad := range []struct {
+		key string
+		val string
+	}{
+		{key: ShutdownTimeoutEnv, val: "0s"},
+		{key: IdempotencyMaxEntriesEnv, val: "0"},
+		{key: IdempotencyTTLEnv, val: "-1m"},
+	} {
+		if _, err := LoadFrom(func(k string) (string, bool) {
+			return bad.val, k == bad.key
+		}); err == nil {
+			t.Errorf("LoadFrom(%s=%q) succeeded, want error", bad.key, bad.val)
+		}
+	}
+}

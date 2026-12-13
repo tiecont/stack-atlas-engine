@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	kafkago "github.com/segmentio/kafka-go"
@@ -36,12 +37,26 @@ type idleConnectionCloser interface {
 	CloseIdleConnections()
 }
 
+// TransportOption configures optional behavior on Transport.
+type TransportOption func(*Transport)
+
+// WithShutdownTimeout sets the maximum duration allowed to drain an in-flight
+// record after the intake context is canceled.
+func WithShutdownTimeout(timeout time.Duration) TransportOption {
+	return func(t *Transport) {
+		if timeout > 0 {
+			t.shutdownTimeout = timeout
+		}
+	}
+}
+
 type Transport struct {
 	reader           messageReader
 	resultWriter     messageWriter
 	quarantineWriter messageWriter
 	quarantineCodec  QuarantineEncoder
 	backoff          time.Duration
+	shutdownTimeout  time.Duration
 	connections      idleConnectionCloser
 }
 
@@ -50,6 +65,7 @@ func NewTransport(
 	quarantineCodec QuarantineEncoder,
 	tlsConfig *tls.Config,
 	saslMechanism sasl.Mechanism,
+	opts ...TransportOption,
 ) (*Transport, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -87,14 +103,20 @@ func NewTransport(
 	resultWriter := newWriter(cfg.Brokers, cfg.ResultTopic, transport)
 	quarantineWriter := newWriter(cfg.Brokers, cfg.QuarantineTopic, transport)
 
-	return &Transport{
+	t := &Transport{
 		reader:           reader,
 		resultWriter:     resultWriter,
 		quarantineWriter: quarantineWriter,
 		quarantineCodec:  quarantineCodec,
 		backoff:          cfg.RetryBackoff,
 		connections:      transport,
-	}, nil
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(t)
+		}
+	}
+	return t, nil
 }
 
 func newWriter(brokers []string, topic string, transport *kafkago.Transport) *kafkago.Writer {
@@ -146,6 +168,9 @@ func (t *Transport) Run(ctx context.Context, consumer *Consumer) error {
 		return errors.New("Kafka request consumer must not be nil")
 	}
 	for {
+		if t.shutdownTimeout > 0 && ctx.Err() != nil {
+			return nil
+		}
 		message, err := t.reader.FetchMessage(ctx)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, io.EOF) {
@@ -162,21 +187,60 @@ func (t *Transport) Run(ctx context.Context, consumer *Consumer) error {
 		}
 
 		record := recordFromMessage(message)
-		for {
-			err := consumer.Handle(ctx, record)
-			if err == nil {
-				break
-			}
-			if ctx.Err() != nil {
-				return nil
-			}
-			if execution.PolicyFor(err) != execution.PolicyRetry {
-				return err
-			}
-			if !waitForRetry(ctx, t.backoff) {
-				return nil
-			}
+		if err := t.handleWithDrain(ctx, consumer, record); err != nil {
+			return err
 		}
+	}
+}
+
+func (t *Transport) handleWithDrain(ctx context.Context, consumer *Consumer, record Record) error {
+	for {
+		handleCtx, stopDrain := t.recordContext(ctx)
+		err := consumer.Handle(handleCtx, record)
+		stopDrain()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if execution.PolicyFor(err) != execution.PolicyRetry {
+			return err
+		}
+		if !waitForRetry(ctx, t.backoff) {
+			return nil
+		}
+	}
+}
+
+func (t *Transport) recordContext(intakeCtx context.Context) (context.Context, func()) {
+	if t.shutdownTimeout <= 0 {
+		return intakeCtx, func() {}
+	}
+
+	drainCtx, cancelDrain := context.WithCancelCause(context.Background())
+	stopWatch := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		select {
+		case <-intakeCtx.Done():
+			timer := time.NewTimer(t.shutdownTimeout)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				cancelDrain(context.DeadlineExceeded)
+			case <-stopWatch:
+			}
+		case <-stopWatch:
+		}
+	}()
+
+	return drainCtx, func() {
+		close(stopWatch)
+		wg.Wait()
+		cancelDrain(nil)
 	}
 }
 
