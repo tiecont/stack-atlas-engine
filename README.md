@@ -6,7 +6,8 @@ independent of the API and Web repositories.
 ## Worker runtime and configuration
 
 `go run ./cmd/worker` starts the worker process, writes JSON logs to stdout,
-and stops cleanly on SIGINT or SIGTERM.
+and stops cleanly on SIGINT or SIGTERM. See [`.env.example`](.env.example) for a
+complete local configuration template (zero secrets).
 
 - `ENGINE_LOG_LEVEL`: `debug`, `info`, `warn`, or `error` (default: `info`).
 - `ENGINE_SHUTDOWN_TIMEOUT`: bounded drain duration on shutdown (default: `10s`).
@@ -46,3 +47,9 @@ defaults to `250ms`).
 
 The multi-stage `Dockerfile` builds a non-root (`10001:10001`) runtime image with
 a pinned Go toolchain, pre-warmed stdlib cache, and `/healthz` check.
+
+## Operations and releases
+
+- [Operations Runbook](docs/operations/operations-runbook.md) — Linux namespace prerequisites, Kafka/Redpanda topics and DLQ triage/replay, `/healthz` / `/readyz` / `/metrics` alerts, graceful drain, and incident recovery.
+- [Execution Contract Boundary](docs/execution-contract-boundary.md) — domain/wire separation, at-least-once offset policy, and security guarantees.
+- [Changelog](CHANGELOG.md) — release history (`v1.0.0`).
