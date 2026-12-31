@@ -3,6 +3,7 @@ package observability
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,12 +24,14 @@ func TestMetricsPrometheusOutputAndConcurrency(t *testing.T) {
 			defer wg.Done()
 			m.IncActiveJobs()
 			m.ObserveSandboxStartup(20 * time.Millisecond)
+			m.ObserveQueueWait(120 * time.Millisecond)
 			if idx%2 == 0 {
 				m.RecordExecution("PASSED", 150*time.Millisecond)
 			} else {
 				m.RecordExecution("TIMEOUT", 1200*time.Millisecond)
 				m.IncPublishFailures()
 				m.IncCleanupFailures()
+				m.IncDLQPublished("invalid_contract")
 			}
 			m.DecActiveJobs()
 		}(i)
@@ -57,6 +60,10 @@ func TestMetricsPrometheusOutputAndConcurrency(t *testing.T) {
 		`engine_active_jobs 0`,
 		`# TYPE engine_sandbox_startup_seconds histogram`,
 		`engine_sandbox_startup_seconds_count 8`,
+		`# TYPE engine_dlq_published_total counter`,
+		`engine_dlq_published_total{failure_class="invalid_contract"} 4`,
+		`# TYPE engine_queue_wait_seconds histogram`,
+		`engine_queue_wait_seconds_count 8`,
 	}
 	for _, want := range required {
 		if !strings.Contains(out, want) {
@@ -160,5 +167,33 @@ func TestNewServerValidation(t *testing.T) {
 	}
 	if _, err := NewServer(":9090", NewMetrics(), nil); err == nil {
 		t.Fatal("NewServer with nil logger succeeded, want error")
+	}
+}
+
+func TestReadyzGatesOnLiveDependencyChecks(t *testing.T) {
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	srv, err := NewServer("127.0.0.1:0", NewMetrics(), logger)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	srv.SetReady(true)
+	srv.SetReadinessCheck("sandbox", func(context.Context) error { return nil })
+	srv.SetReadinessCheck("kafka", func(context.Context) error { return errors.New("broker unreachable") })
+
+	h := srv.Handler()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz with failing check = %d, want 503; body=%q", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "broker unreachable") {
+		t.Errorf("expected failing check reason in body, got %q", rec.Body.String())
+	}
+
+	srv.SetReadinessCheck("kafka", func(context.Context) error { return nil })
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"ready"`) {
+		t.Fatalf("/readyz with passing checks = %d %q, want 200 ready", rec.Code, rec.Body.String())
 	}
 }

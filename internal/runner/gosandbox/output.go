@@ -4,97 +4,24 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"stack-atlas-engine/internal/execution"
+	"stack-atlas-engine/internal/runner/isolation"
 )
 
 const (
-	maxJSONLineBytes = 256 << 10 // 256 KiB cap per raw JSON line while draining oversized streams.
-	stderrChunkBytes = 32 << 10
+	maxOutputLineBytes = 256 << 10 // 256 KiB cap per raw line while draining oversized streams.
+	test2jsonFrameByte = 0x16      // ASCII SYN (^V) emitted by Go testing under -test.v=test2json.
 )
-
-type boundedUTF8Buffer struct {
-	limit     int
-	buf       []byte
-	truncated bool
-}
-
-func newBoundedUTF8Buffer(limit int) *boundedUTF8Buffer {
-	if limit < 0 {
-		limit = 0
-	}
-	return &boundedUTF8Buffer{limit: limit}
-}
-
-func (b *boundedUTF8Buffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if len(b.buf) >= b.limit {
-		b.truncated = true
-		return len(p), nil
-	}
-	remaining := b.limit - len(b.buf)
-	if len(p) > remaining {
-		b.buf = append(b.buf, p[:remaining]...)
-		b.truncated = true
-		return len(p), nil
-	}
-	b.buf = append(b.buf, p...)
-	return len(p), nil
-}
-
-func (b *boundedUTF8Buffer) WriteString(s string) {
-	_, _ = b.Write([]byte(s))
-}
-
-func (b *boundedUTF8Buffer) MarkTruncated() {
-	b.truncated = true
-}
-
-func (b *boundedUTF8Buffer) Result() (string, bool) {
-	if len(b.buf) == 0 {
-		return "", b.truncated
-	}
-	data := b.buf
-	if b.truncated {
-		// Drop trailing incomplete multi-byte UTF-8 sequence created by byte slicing.
-		for len(data) > 0 && !utf8.Valid(data) {
-			if utf8.FullRune(data) {
-				break
-			}
-			// Trim at most 3 trailing continuation/start bytes.
-			if len(b.buf)-len(data) >= 3 {
-				break
-			}
-			data = data[:len(data)-1]
-		}
-	}
-	out := string(data)
-	if !utf8.ValidString(out) {
-		out = strings.ToValidUTF8(out, "\uFFFD")
-		if len(out) > b.limit && b.limit >= 0 {
-			out = trimToValidUTF8Bytes(out, b.limit)
-			b.truncated = true
-		}
-	}
-	return out, b.truncated
-}
-
-func trimToValidUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
 
 type goTestEvent struct {
 	Action      string `json:"Action"`
@@ -104,35 +31,148 @@ type goTestEvent struct {
 	FailedBuild string `json:"FailedBuild"`
 }
 
+// goHarnessVerdict is written by the trusted engine-generated TestMain harness
+// to out-of-band fd=3 after testing.M.Run() completes.
+type goHarnessVerdict struct {
+	Nonce     string `json:"nonce"`
+	Pkg       string `json:"pkg"`
+	Completed bool   `json:"completed"`
+	ExitCode  int    `json:"exit_code"`
+}
+
+func parseGoHarnessVerdict(raw []byte, expectedNonce, expectedPkg string) (goHarnessVerdict, bool) {
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		var v goHarnessVerdict
+		if err := json.Unmarshal(trimmed, &v); err != nil {
+			continue
+		}
+		if v.Completed && v.Nonce != "" && v.Nonce == expectedNonce && (expectedPkg == "" || v.Pkg == expectedPkg) {
+			return v, true
+		}
+	}
+	return goHarnessVerdict{}, false
+}
+
+// testRunAccumulator consumes framed -test.v=test2json output from compiled
+// Go test binaries with package-qualified test keys so multi-package runs
+// cannot collide and spoofed unframed lines cannot transition test state.
 type testRunAccumulator struct {
-	stdout          *boundedUTF8Buffer
-	testStates      map[string]string
-	buildFailed     bool
-	packageFailed   bool
-	sawPanicOrFatal bool
+	stdout         *isolation.BoundedUTF8Buffer
+	currentPkg     string
+	expectedTests  map[string]struct{}
+	testStates     map[string]string
+	buildFailed    bool
+	packageFailed  bool
+	sawPackagePass bool
+	framedMode     bool
 }
 
 func newTestRunAccumulator(maxOutputBytes int) *testRunAccumulator {
 	return &testRunAccumulator{
-		stdout:     newBoundedUTF8Buffer(maxOutputBytes),
+		stdout:     isolation.NewBoundedUTF8Buffer(maxOutputBytes),
 		testStates: make(map[string]string),
 	}
+}
+
+func newFramedTestAccumulator(maxOutputBytes int, expectedTests map[string]struct{}) *testRunAccumulator {
+	return &testRunAccumulator{
+		stdout:        isolation.NewBoundedUTF8Buffer(maxOutputBytes),
+		expectedTests: expectedTests,
+		testStates:    make(map[string]string),
+		framedMode:    true,
+	}
+}
+
+func (a *testRunAccumulator) setCurrentPackage(pkgKey string) {
+	a.currentPkg = pkgKey
 }
 
 func (a *testRunAccumulator) consumeStdout(r io.Reader) {
 	br := bufio.NewReaderSize(r, 32<<10)
 	for {
-		line, lineTruncated, err := readLineBounded(br, maxJSONLineBytes)
+		line, lineTruncated, err := isolation.ReadLineBounded(br, maxOutputLineBytes)
 		if lineTruncated {
 			a.stdout.MarkTruncated()
 		}
 		if len(line) > 0 {
-			a.processLine(line)
+			if a.framedMode {
+				a.processFramedLine(line)
+			} else {
+				a.processLine(line)
+			}
 		}
 		if err != nil {
 			break
 		}
 	}
+}
+
+func stripTest2JSONControlChars(s string) string {
+	return strings.NewReplacer("\x16", "", "\x0f", "", "\x0e", "").Replace(s)
+}
+
+func (a *testRunAccumulator) processFramedLine(line []byte) {
+	if len(line) > 0 && line[0] == test2jsonFrameByte {
+		clean := stripTest2JSONControlChars(string(line[1:]))
+		a.stdout.WriteString(clean)
+		trimmed := strings.TrimSpace(clean)
+		switch {
+		case strings.HasPrefix(trimmed, "--- PASS: "):
+			if name := parseFramedTestName(strings.TrimPrefix(trimmed, "--- PASS: ")); name != "" {
+				a.recordTestState(name, "pass")
+			}
+		case strings.HasPrefix(trimmed, "--- FAIL: "):
+			if name := parseFramedTestName(strings.TrimPrefix(trimmed, "--- FAIL: ")); name != "" {
+				a.recordTestState(name, "fail")
+			}
+		case strings.HasPrefix(trimmed, "--- SKIP: "):
+			if name := parseFramedTestName(strings.TrimPrefix(trimmed, "--- SKIP: ")); name != "" {
+				a.recordTestState(name, "skip")
+			}
+		case trimmed == "PASS":
+			a.sawPackagePass = true
+		case trimmed == "FAIL":
+			a.packageFailed = true
+		}
+		return
+	}
+
+	// Unframed line: learner stdout. Strip test2json framing control bytes so
+	// human-readable output stays clean, and NEVER alter test states.
+	a.stdout.WriteString(stripTest2JSONControlChars(string(line)))
+}
+
+func parseFramedTestName(rest string) string {
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func qualifyTestKey(pkgKey, testName string) string {
+	if pkgKey == "" || pkgKey == "." {
+		return testName
+	}
+	return pkgKey + "::" + testName
+}
+
+func (a *testRunAccumulator) recordTestState(testName, state string) {
+	// Count top-level tests only (ignore subtests like TestFoo/case1).
+	if strings.Contains(testName, "/") {
+		return
+	}
+	key := qualifyTestKey(a.currentPkg, testName)
+	if len(a.expectedTests) > 0 {
+		if _, allowed := a.expectedTests[key]; !allowed {
+			return
+		}
+	}
+	a.testStates[key] = state
 }
 
 func (a *testRunAccumulator) processLine(line []byte) {
@@ -146,9 +186,6 @@ func (a *testRunAccumulator) processLine(line []byte) {
 			case "build-output", "output":
 				if ev.Output != "" {
 					a.stdout.WriteString(ev.Output)
-					if looksLikeRuntimeCrash(ev.Output) {
-						a.sawPanicOrFatal = true
-					}
 				}
 			case "pass", "fail", "skip":
 				if ev.FailedBuild != "" {
@@ -157,20 +194,18 @@ func (a *testRunAccumulator) processLine(line []byte) {
 				if ev.Test == "" {
 					if ev.Action == "fail" {
 						a.packageFailed = true
+					} else if ev.Action == "pass" {
+						a.sawPackagePass = true
 					}
-				} else if !strings.Contains(ev.Test, "/") {
-					a.testStates[ev.Test] = ev.Action
+				} else {
+					a.recordTestState(ev.Test, ev.Action)
 				}
 			}
 			return
 		}
 	}
 
-	raw := string(line)
-	a.stdout.WriteString(raw)
-	if looksLikeRuntimeCrash(raw) {
-		a.sawPanicOrFatal = true
-	}
+	a.stdout.WriteString(string(line))
 }
 
 func (a *testRunAccumulator) summary() execution.TestSummary {
@@ -187,101 +222,174 @@ func (a *testRunAccumulator) summary() execution.TestSummary {
 	return s
 }
 
-func looksLikeRuntimeCrash(text string) bool {
-	return strings.Contains(text, "panic: ") ||
-		strings.Contains(text, "fatal error:") ||
-		strings.Contains(text, "runtime error:") ||
-		strings.Contains(text, "SIGSEGV:") ||
-		strings.Contains(text, "SIGABRT:")
-}
-
-func consumeStderr(r io.Reader, maxOutputBytes int) (string, bool, bool) {
-	buf := newBoundedUTF8Buffer(maxOutputBytes)
-	tmp := make([]byte, stderrChunkBytes)
-	var sawCrash bool
-	for {
-		n, err := r.Read(tmp)
-		if n > 0 {
-			chunk := tmp[:n]
-			_, _ = buf.Write(chunk)
-			if !sawCrash && looksLikeRuntimeCrash(string(chunk)) {
-				sawCrash = true
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
-	text, truncated := buf.Result()
-	return text, truncated, sawCrash
-}
-
-// readLineBounded reads a single '\n'-terminated line up to maxBytes without
-// buffering unbounded memory if a line lacks newlines.
-func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
-	var line []byte
-	truncated := false
-	for {
-		frag, err := br.ReadSlice('\n')
-		if len(frag) > 0 {
-			if len(line) < maxBytes {
-				remain := maxBytes - len(line)
-				if len(frag) > remain {
-					line = append(line, frag[:remain]...)
-					truncated = true
-				} else {
-					line = append(line, frag...)
-				}
-			} else {
-				truncated = true
-			}
-		}
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return line, truncated, err
-		}
-	}
-}
-
+// classifyStatus classifies Go test binary execution using exit code, OS signal
+// status, build phase outcome, authenticated fd=3 harness verdict verification,
+// and strict Total > 0 && Failed == 0 && Passed == Total (zero skips allowed).
 func classifyStatus(
 	exitCode int,
+	signaled bool,
 	timedOut bool,
+	verdictVerified bool,
 	acc *testRunAccumulator,
-	stderrText string,
-	stderrCrash bool,
 	summary execution.TestSummary,
-) (execution.Outcome, execution.Status) {
+) (execution.Outcome, execution.Status, string) {
 	if timedOut {
-		return execution.OutcomeFailed, execution.StatusTimeout
-	}
-	if exitCode == 0 && !acc.buildFailed && !acc.packageFailed && summary.Failed == 0 {
-		return execution.OutcomeSucceeded, execution.StatusPassed
+		return execution.OutcomeFailed, execution.StatusTimeout, ""
 	}
 	if acc.buildFailed {
-		return execution.OutcomeFailed, execution.StatusCompileError
+		return execution.OutcomeFailed, execution.StatusCompileError, ""
 	}
-	if acc.sawPanicOrFatal || stderrCrash {
-		return execution.OutcomeFailed, execution.StatusRuntimeError
+	if signaled || exitCode < 0 || exitCode >= 2 {
+		return execution.OutcomeFailed, execution.StatusRuntimeError, ""
 	}
-	// Go testing exits 1 on normal test failures, whereas Go runtime aborts/signals
-	// exit >= 2 or negative (-1). If no tests ran and exit != 0, treat Go toolchain
-	// setup/module errors as COMPILE_ERROR and crashes/signals as RUNTIME_ERROR.
-	if summary.Total == 0 {
-		if looksLikeCompileOrModuleError(stderrText) || exitCode == 1 {
-			return execution.OutcomeFailed, execution.StatusCompileError
+	if exitCode == 0 {
+		if !verdictVerified {
+			return execution.OutcomeFailed, execution.StatusFailed, "grader error: missing nonce-authenticated TestMain verdict on result pipe (possible early os.Exit(0) bypass)"
 		}
-		return execution.OutcomeFailed, execution.StatusRuntimeError
+		if acc.packageFailed || summary.Failed > 0 {
+			return execution.OutcomeFailed, execution.StatusFailed, ""
+		}
+		if summary.Total == 0 {
+			return execution.OutcomeFailed, execution.StatusFailed, "grader error: 0 tests executed (passing requires at least one verified grader test)"
+		}
+		if summary.Passed < summary.Total {
+			return execution.OutcomeFailed, execution.StatusFailed, fmt.Sprintf("grader error: %d of %d tests were skipped (zero skipped tests allowed for PASS)", summary.Total-summary.Passed, summary.Total)
+		}
+		if acc.framedMode && !acc.sawPackagePass {
+			return execution.OutcomeFailed, execution.StatusFailed, "grader error: test binary exited 0 without emitting package PASS framing"
+		}
+		if len(acc.expectedTests) > 0 && summary.Total < len(acc.expectedTests) {
+			return execution.OutcomeFailed, execution.StatusFailed, "grader error: not all expected grader tests executed"
+		}
+		return execution.OutcomeSucceeded, execution.StatusPassed, ""
 	}
-	if summary.Failed > 0 || acc.packageFailed || exitCode == 1 {
-		return execution.OutcomeFailed, execution.StatusFailed
+	if summary.Failed > 0 || acc.packageFailed {
+		return execution.OutcomeFailed, execution.StatusFailed, ""
 	}
-	return execution.OutcomeFailed, execution.StatusRuntimeError
+	if summary.Total == 0 {
+		return execution.OutcomeFailed, execution.StatusRuntimeError, ""
+	}
+	return execution.OutcomeFailed, execution.StatusFailed, ""
 }
 
-func looksLikeCompileOrModuleError(stderrText string) bool {
-	return strings.Contains(stderrText, "go.mod") ||
-		strings.Contains(stderrText, "cannot find") ||
-		strings.Contains(stderrText, "GOPROXY=off") ||
-		strings.Contains(stderrText, "build failed") ||
-		strings.Contains(stderrText, "syntax error") ||
-		strings.Contains(stderrText, "no Go files")
+type graderPackageMeta struct {
+	pkgName     string
+	hasTestMain bool
+	testNames   []string
+}
+
+// inspectGraderTestPackages parses trusted grader *_test.go files using go/parser,
+// grouped by workspace-relative package directory ("." or "sub/pkg").
+func inspectGraderTestPackages(testFiles []execution.SourceFile) map[string]*graderPackageMeta {
+	byDir := make(map[string]*graderPackageMeta)
+	fset := token.NewFileSet()
+	for _, tf := range testFiles {
+		if !strings.HasSuffix(tf.Path, "_test.go") {
+			continue
+		}
+		if hasBuildConstraint(tf.Content) {
+			continue
+		}
+		parsed, err := parser.ParseFile(fset, tf.Path, tf.Content, 0)
+		if err != nil {
+			continue
+		}
+		dir := filepath.ToSlash(filepath.Dir(tf.Path))
+		if dir == "" {
+			dir = "."
+		}
+		meta, ok := byDir[dir]
+		if !ok {
+			meta = &graderPackageMeta{pkgName: parsed.Name.Name}
+			byDir[dir] = meta
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Name == nil {
+				continue
+			}
+			if fn.Name.Name == "TestMain" {
+				meta.hasTestMain = true
+				continue
+			}
+			if isGoTestFunc(fn) {
+				meta.testNames = append(meta.testNames, fn.Name.Name)
+			}
+		}
+	}
+	return byDir
+}
+
+func hasBuildConstraint(src string) bool {
+	for _, line := range strings.Split(src, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "package ") {
+			return false
+		}
+		if strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ") {
+			return true
+		}
+	}
+	return false
+}
+
+func isGoTestFunc(fn *ast.FuncDecl) bool {
+	name := fn.Name.Name
+	if !strings.HasPrefix(name, "Test") || name == "TestMain" {
+		return false
+	}
+	if len(name) > 4 {
+		r, _ := utf8.DecodeRuneInString(name[4:])
+		if unicode.IsLower(r) {
+			return false
+		}
+	}
+	if fn.Type == nil || fn.Type.Params == nil || len(fn.Type.Params.List) != 1 {
+		return false
+	}
+	param := fn.Type.Params.List[0]
+	if len(param.Names) > 1 {
+		return false
+	}
+	star, ok := param.Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	return sel.Sel != nil && sel.Sel.Name == "T"
+}
+
+func renderGoHarnessTestSource(pkgName, pkgKey, nonce string) string {
+	return fmt.Sprintf(`package %s
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	type stackAtlasVerdict struct {
+		Nonce     string `+"`json:\"nonce\"`"+`
+		Pkg       string `+"`json:\"pkg\"`"+`
+		Completed bool   `+"`json:\"completed\"`"+`
+		ExitCode  int    `+"`json:\"exit_code\"`"+`
+	}
+	if f := os.NewFile(3, "stackatlas-verdict"); f != nil {
+		payload, _ := json.Marshal(stackAtlasVerdict{
+			Nonce:     %q,
+			Pkg:       %q,
+			Completed: true,
+			ExitCode:  code,
+		})
+		_, _ = f.Write(append(payload, '\n'))
+		_ = f.Close()
+	}
+	os.Exit(code)
+}
+`, pkgName, nonce, pkgKey)
 }

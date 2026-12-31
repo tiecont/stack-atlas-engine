@@ -2,160 +2,141 @@ package gosandbox
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"stack-atlas-engine/internal/execution"
-)
-
-const (
-	defaultTimeoutMS      = 10000
-	defaultMemoryMB       = 256
-	defaultCPUMillicores  = 1000
-	defaultPIDsLimit      = 32
-	defaultMaxOutputBytes = 65536
-	maxPathBytes          = 255
+	"stack-atlas-engine/internal/runner/isolation"
 )
 
 type workspace struct {
+	base       *isolation.Workspace
 	sessionDir string
 	workDir    string
 	homeDir    string
 	gopathDir  string
 	gocacheDir string
 	gomodDir   string
+	buildDir   string
 	tmpDir     string
 }
 
 func (w *workspace) cleanup() error {
-	if w == nil || w.sessionDir == "" {
+	if w == nil {
+		return nil
+	}
+	if w.base != nil {
+		return w.base.Cleanup()
+	}
+	if w.sessionDir == "" {
 		return nil
 	}
 	return os.RemoveAll(w.sessionDir)
 }
 
-func normalizeLimits(l execution.Limits) execution.Limits {
-	if l == (execution.Limits{}) {
-		return execution.Limits{
-			TimeoutMS:      defaultTimeoutMS,
-			MemoryMB:       defaultMemoryMB,
-			CPUMillicores:  defaultCPUMillicores,
-			PIDsLimit:      defaultPIDsLimit,
-			MaxOutputBytes: defaultMaxOutputBytes,
-		}
-	}
-	return l
-}
-
 func validateJobForGo(job execution.Job) (string, execution.Limits, error) {
 	if err := job.Validate(); err != nil {
-		return "", execution.Limits{}, invalidContractErr(err)
+		return "", execution.Limits{}, isolation.InvalidContractErr(err)
 	}
-	if job.Runtime != "go" {
-		return "", execution.Limits{}, invalidContractErr(fmt.Errorf("unsupported runtime %q for gosandbox", job.Runtime))
+	if job.Runtime != execution.RuntimeGo {
+		return "", execution.Limits{}, isolation.InvalidContractErr(fmt.Errorf("unsupported runtime %q for gosandbox", job.Runtime))
 	}
-	if job.GraderSpec.Mode != "" && job.GraderSpec.Mode != "go_test" {
-		return "", execution.Limits{}, invalidContractErr(fmt.Errorf("unsupported grader mode %q", job.GraderSpec.Mode))
+	if job.GraderSpec.Mode != "" && job.GraderSpec.Mode != execution.GraderModeGoTest {
+		return "", execution.Limits{}, isolation.InvalidContractErr(fmt.Errorf("unsupported grader mode %q", job.GraderSpec.Mode))
 	}
-
-	seen := make(map[string]struct{}, len(job.SourceFiles)+len(job.GraderSpec.TestFiles))
-	for _, f := range job.SourceFiles {
-		if err := validateSafeRelativePath(f.Path); err != nil {
-			return "", execution.Limits{}, invalidContractErr(fmt.Errorf("invalid source file path %q: %w", f.Path, err))
-		}
-		if _, exists := seen[f.Path]; exists {
-			return "", execution.Limits{}, invalidContractErr(fmt.Errorf("duplicate file path %q", f.Path))
-		}
-		seen[f.Path] = struct{}{}
+	if err := isolation.ValidateJobFiles(job.SourceFiles, job.GraderSpec.TestFiles); err != nil {
+		return "", execution.Limits{}, err
 	}
-	for _, f := range job.GraderSpec.TestFiles {
-		if err := validateSafeRelativePath(f.Path); err != nil {
-			return "", execution.Limits{}, invalidContractErr(fmt.Errorf("invalid test file path %q: %w", f.Path, err))
-		}
-		if _, exists := seen[f.Path]; exists {
-			return "", execution.Limits{}, invalidContractErr(fmt.Errorf("colliding or duplicate test file path %q", f.Path))
-		}
-		seen[f.Path] = struct{}{}
+	if err := validateLearnerGoSources(job.SourceFiles); err != nil {
+		return "", execution.Limits{}, isolation.InvalidContractErr(err)
 	}
 
 	entryPkg := job.GraderSpec.EntryPackage
 	if entryPkg == "" {
 		entryPkg = "."
 	}
-	if err := validateEntryPackage(entryPkg); err != nil {
-		return "", execution.Limits{}, invalidContractErr(err)
+	if err := isolation.ValidateEntryPackage(entryPkg); err != nil {
+		return "", execution.Limits{}, isolation.InvalidContractErr(err)
 	}
 
-	return entryPkg, normalizeLimits(job.Limits), nil
+	return entryPkg, isolation.NormalizeLimits(job.Limits), nil
 }
 
-func validateSafeRelativePath(p string) error {
-	if len(p) == 0 || len(p) > maxPathBytes {
-		return fmt.Errorf("path length must be 1..%d bytes", maxPathBytes)
-	}
-	if !utf8.ValidString(p) {
-		return fmt.Errorf("path must be valid UTF-8")
-	}
-	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
-		return fmt.Errorf("path must be relative without leading or trailing slash")
-	}
-	for i := 0; i < len(p); i++ {
-		b := p[i]
-		if b == '\\' || b == ':' || b == 0 || b < 0x20 || b == 0x7f {
-			return fmt.Errorf("path contains forbidden character")
+// validateLearnerGoSources enforces static pre-compilation security invariants:
+//   - Rejects //go:embed, //go:linkname, and //go:cgo_* compiler directives in
+//     learner .go files (blocking hidden test embedding and runtime tampering).
+//   - Rejects `replace` directives in learner go.mod files (blocking arbitrary
+//     local filesystem module imports).
+func validateLearnerGoSources(sourceFiles []execution.SourceFile) error {
+	fset := token.NewFileSet()
+	for _, f := range sourceFiles {
+		base := filepath.Base(f.Path)
+		if base == "go.mod" {
+			if err := validateGoModNoReplace(f.Path, f.Content); err != nil {
+				return err
+			}
+			continue
 		}
-	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("path contains forbidden segment %q", seg)
+		if !strings.HasSuffix(base, ".go") {
+			continue
 		}
-	}
-	cleaned := filepath.Clean(filepath.FromSlash(p))
-	if !filepath.IsLocal(cleaned) {
-		return fmt.Errorf("path escapes workspace root")
+		// Raw line scan catches directives even when a file also contains syntax errors.
+		for _, line := range strings.Split(f.Content, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if isForbiddenGoDirective(trimmed) {
+				return fmt.Errorf("source file %q contains forbidden Go compiler directive", f.Path)
+			}
+		}
+		// AST comment scan catches directives inside parsed comment groups.
+		if parsed, err := parser.ParseFile(fset, f.Path, f.Content, parser.ParseComments); err == nil {
+			for _, cg := range parsed.Comments {
+				for _, c := range cg.List {
+					if isForbiddenGoDirective(strings.TrimSpace(c.Text)) {
+						return fmt.Errorf("source file %q contains forbidden Go compiler directive", f.Path)
+					}
+				}
+			}
+		}
 	}
 	return nil
 }
 
-func validateEntryPackage(pkg string) error {
-	if len(pkg) == 0 || len(pkg) > maxPathBytes {
-		return fmt.Errorf("entry_package length must be 1..%d bytes", maxPathBytes)
-	}
-	if strings.HasPrefix(pkg, "/") || strings.HasPrefix(pkg, "-") {
-		return fmt.Errorf("entry_package %q must not start with '/' or '-'", pkg)
-	}
-	for _, r := range pkg {
-		if unicode.IsSpace(r) || r == '\\' || r == ':' || r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return fmt.Errorf("entry_package %q contains forbidden character", pkg)
+func isForbiddenGoDirective(comment string) bool {
+	return strings.HasPrefix(comment, "//go:embed") ||
+		strings.HasPrefix(comment, "//go:linkname") ||
+		strings.HasPrefix(comment, "//go:cgo_")
+}
+
+func validateGoModNoReplace(filePath, content string) error {
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := rawLine
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
 		}
-	}
-	for _, seg := range strings.Split(pkg, "/") {
-		if seg == "" || seg == ".." {
-			return fmt.Errorf("entry_package %q contains forbidden segment %q", pkg, seg)
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
 		}
-	}
-	if pkg == "." || pkg == "./..." {
-		return nil
-	}
-	trimmed := strings.TrimPrefix(pkg, "./")
-	trimmed = strings.TrimSuffix(trimmed, "/...")
-	if trimmed == "" || !filepath.IsLocal(filepath.FromSlash(trimmed)) {
-		return fmt.Errorf("entry_package %q must resolve inside workspace", pkg)
+		if trimmed == "replace" ||
+			strings.HasPrefix(trimmed, "replace ") ||
+			strings.HasPrefix(trimmed, "replace\t") ||
+			strings.HasPrefix(trimmed, "replace(") {
+			return fmt.Errorf("source file %q contains forbidden go.mod replace directive", filePath)
+		}
 	}
 	return nil
 }
 
-func resolveEntryPackage(workDir, rawEntryPkg string) (string, error) {
+func resolveEntryPackage(workDir, rawEntryPkg string) (string, string, error) {
 	if rawEntryPkg == "." || rawEntryPkg == "./..." {
-		return rawEntryPkg, nil
+		return rawEntryPkg, workDir, nil
 	}
 	localPkg := rawEntryPkg
 	if !strings.HasPrefix(localPkg, "./") {
@@ -166,28 +147,71 @@ func resolveEntryPackage(workDir, rawEntryPkg string) (string, error) {
 	targetDir := filepath.Join(workDir, filepath.FromSlash(relDir))
 	info, err := os.Stat(targetDir)
 	if err != nil || !info.IsDir() {
-		return "", invalidContractErr(fmt.Errorf("entry_package %q directory does not exist in workspace", rawEntryPkg))
+		return "", "", isolation.InvalidContractErr(fmt.Errorf("entry_package %q directory does not exist in workspace", rawEntryPkg))
 	}
-	if err := assertWithinRoot(workDir, targetDir); err != nil {
-		return "", invalidContractErr(err)
+	if err := isolation.AssertWithinRoot(workDir, targetDir); err != nil {
+		return "", "", isolation.InvalidContractErr(err)
 	}
-	return localPkg, nil
+	return localPkg, targetDir, nil
+}
+
+// hasMainPackage reports whether dir contains at least one non-test Go file
+// declaring `package main` (or a file with a syntax error that should be
+// diagnosed by the Go compiler rather than rejected up front).
+func hasMainPackage(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	fset := token.NewFileSet()
+	sawGoFile := false
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		sawGoFile = true
+		fullPath := filepath.Join(dir, entry.Name())
+		parsed, parseErr := parser.ParseFile(fset, fullPath, nil, parser.PackageClauseOnly)
+		if parseErr != nil {
+			// Delegate syntax errors to `go build` for accurate compiler diagnostics.
+			return true
+		}
+		if parsed.Name != nil && parsed.Name.Name == "main" {
+			return true
+		}
+	}
+	return !sawGoFile
+}
+
+// isArchiveFile reports whether filePath starts with the Unix ar/Go archive
+// header (`!<arch>\n`), which `go build -o` emits for non-main packages.
+func isArchiveFile(filePath string) bool {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [8]byte
+	n, _ := io.ReadFull(f, hdr[:])
+	return n >= 8 && string(hdr[:8]) == "!<arch>\n"
 }
 
 func materializeWorkspace(baseTempDir, stdlibCacheDir string, job execution.Job) (*workspace, error) {
-	sessionDir, err := os.MkdirTemp(baseTempDir, "stack-atlas-exec-*")
+	base, err := isolation.MaterializeWorkspace(baseTempDir, job.SourceFiles, job.GraderSpec.TestFiles)
 	if err != nil {
-		return nil, fmt.Errorf("create sandbox session directory: %w", err)
+		return nil, err
 	}
 
 	ws := &workspace{
-		sessionDir: sessionDir,
-		workDir:    filepath.Join(sessionDir, "work"),
-		homeDir:    filepath.Join(sessionDir, "env", "home"),
-		gopathDir:  filepath.Join(sessionDir, "env", "gopath"),
-		gocacheDir: filepath.Join(sessionDir, "env", "gocache"),
-		gomodDir:   filepath.Join(sessionDir, "env", "gomodcache"),
-		tmpDir:     filepath.Join(sessionDir, "env", "tmp"),
+		base:       base,
+		sessionDir: base.SessionDir,
+		workDir:    base.WorkDir,
+		homeDir:    base.HomeDir,
+		gopathDir:  filepath.Join(base.SessionDir, "env", "gopath"),
+		gocacheDir: filepath.Join(base.SessionDir, "env", "gocache"),
+		gomodDir:   filepath.Join(base.SessionDir, "env", "gomodcache"),
+		buildDir:   filepath.Join(base.SessionDir, "env", "build"),
+		tmpDir:     base.TmpDir,
 	}
 
 	cleanupOnErr := true
@@ -197,26 +221,15 @@ func materializeWorkspace(baseTempDir, stdlibCacheDir string, job execution.Job)
 		}
 	}()
 
-	for _, dir := range []string{ws.workDir, ws.homeDir, ws.gopathDir, ws.gocacheDir, ws.gomodDir, ws.tmpDir} {
+	for _, dir := range []string{ws.gopathDir, ws.gocacheDir, ws.gomodDir, ws.buildDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("create sandbox directory %s: %w", dir, err)
 		}
 	}
 
 	if stdlibCacheDir != "" {
-		if err := copyDirIsolated(stdlibCacheDir, ws.gocacheDir); err != nil {
+		if err := seedGoCacheOverlay(stdlibCacheDir, ws.gocacheDir); err != nil {
 			return nil, fmt.Errorf("seed sandbox gocache: %w", err)
-		}
-	}
-
-	for _, f := range job.SourceFiles {
-		if err := writeWorkspaceFile(ws.workDir, f.Path, f.Content); err != nil {
-			return nil, err
-		}
-	}
-	for _, f := range job.GraderSpec.TestFiles {
-		if err := writeWorkspaceFile(ws.workDir, f.Path, f.Content); err != nil {
-			return nil, err
 		}
 	}
 
@@ -224,106 +237,36 @@ func materializeWorkspace(baseTempDir, stdlibCacheDir string, job execution.Job)
 	return ws, nil
 }
 
-func writeWorkspaceFile(workDir, relSlashPath, content string) error {
-	relPath := filepath.FromSlash(relSlashPath)
-	if !filepath.IsLocal(relPath) {
-		return invalidContractErr(fmt.Errorf("path %q escapes workspace", relSlashPath))
-	}
+// removeTestFilesFromWorkDir removes all *_test.go files from ws.workDir after
+// Phase 1 compilation so compiled learner code in Phase 2 cannot read hidden
+// grader test sources or the injected harness source.
+func removeTestFilesFromWorkDir(workDir string) error {
+	return filepath.WalkDir(workDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		if strings.HasSuffix(d.Name(), "_test.go") {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
-	targetPath := filepath.Join(workDir, relPath)
-	parentDir := filepath.Dir(targetPath)
-
-	// Walk every path segment under workDir to reject symlinks before writing.
-	if err := mkdirAllNoSymlink(workDir, parentDir); err != nil {
+func seedGoCacheOverlay(srcDir, dstDir string) error {
+	absSrc, err := filepath.Abs(srcDir)
+	if err != nil {
 		return err
 	}
-	if err := assertWithinRoot(workDir, parentDir); err != nil {
-		return invalidContractErr(err)
-	}
-
-	if info, err := os.Lstat(targetPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return invalidContractErr(fmt.Errorf("target path %q is a symlink", relSlashPath))
-		}
-		return invalidContractErr(fmt.Errorf("target path %q already exists", relSlashPath))
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat target %q: %w", relSlashPath, err)
-	}
-
-	f, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("open workspace file %q: %w", relSlashPath, err)
-	}
-	_, writeErr := io.WriteString(f, content)
-	closeErr := f.Close()
-	if writeErr != nil {
-		return fmt.Errorf("write workspace file %q: %w", relSlashPath, writeErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close workspace file %q: %w", relSlashPath, closeErr)
-	}
-	return nil
-}
-
-func mkdirAllNoSymlink(rootDir, targetDir string) error {
-	rel, err := filepath.Rel(rootDir, targetDir)
-	if err != nil || !filepath.IsLocal(rel) && rel != "." {
-		return invalidContractErr(fmt.Errorf("directory %q escapes workspace root", targetDir))
-	}
-	if rel == "." {
-		return nil
-	}
-	cur := rootDir
-	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
-		cur = filepath.Join(cur, seg)
-		info, err := os.Lstat(cur)
-		if errors.Is(err, os.ErrNotExist) {
-			if mkErr := os.Mkdir(cur, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
-				return fmt.Errorf("mkdir %s: %w", cur, mkErr)
-			}
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("lstat %s: %w", cur, err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return invalidContractErr(fmt.Errorf("symlink detected in workspace path %q", cur))
-		}
-		if !info.IsDir() {
-			return invalidContractErr(fmt.Errorf("non-directory parent component %q", cur))
-		}
-	}
-	return nil
-}
-
-func assertWithinRoot(rootDir, candidate string) error {
-	evalRoot, err := filepath.EvalSymlinks(rootDir)
-	if err != nil {
-		return fmt.Errorf("resolve workspace root: %w", err)
-	}
-	evalCand, err := filepath.EvalSymlinks(candidate)
-	if err != nil {
-		return fmt.Errorf("resolve path %q: %w", candidate, err)
-	}
-	rel, err := filepath.Rel(evalRoot, evalCand)
-	if err != nil {
-		return fmt.Errorf("path escapes workspace root: %w", err)
-	}
-	if rel != "." && !filepath.IsLocal(rel) {
-		return fmt.Errorf("resolved path escapes workspace root")
-	}
-	return nil
-}
-
-func copyDirIsolated(srcDir, dstDir string) error {
-	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, walkErr error) error {
+	return filepath.WalkDir(absSrc, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("unexpected symlink in stdlib cache: %s", path)
 		}
-		rel, err := filepath.Rel(srcDir, path)
+		rel, err := filepath.Rel(absSrc, path)
 		if err != nil {
 			return err
 		}
@@ -334,23 +277,34 @@ func copyDirIsolated(srcDir, dstDir string) error {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o700)
 		}
-		srcFile, err := os.Open(path)
-		if err != nil {
-			return err
+		base := d.Name()
+		if base == "README" || base == "trim.txt" {
+			return copySingleFile(path, target)
 		}
-		defer srcFile.Close()
-
-		dstFile, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-		if err != nil {
-			return err
+		if err := os.Symlink(path, target); err != nil {
+			return copySingleFile(path, target)
 		}
-		_, copyErr := io.Copy(dstFile, srcFile)
-		closeErr := dstFile.Close()
-		if copyErr != nil {
-			return copyErr
-		}
-		return closeErr
+		return nil
 	})
+}
+
+func copySingleFile(srcPath, dstPath string) error {
+	srcFile, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	dstFile, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dstFile, srcFile)
+	closeErr := dstFile.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 func buildStdlibCache(ctx context.Context, goBinary, baseTempDir, cacheDir string) error {
@@ -413,5 +367,13 @@ func TestWarmup(t *testing.T) {}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("warm stdlib gocache: %w: %s", err, strings.TrimSpace(string(out)))
 	}
+
+	_ = filepath.WalkDir(cacheDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		_ = os.Chmod(path, 0o444)
+		return nil
+	})
 	return nil
 }

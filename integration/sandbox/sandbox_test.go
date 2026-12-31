@@ -2,9 +2,9 @@ package sandbox_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,6 +17,7 @@ import (
 	"stack-atlas-engine/internal/execution"
 	"stack-atlas-engine/internal/platform/kafka"
 	"stack-atlas-engine/internal/runner/gosandbox"
+	"stack-atlas-engine/internal/runner/registry"
 )
 
 var (
@@ -228,36 +229,33 @@ func TestSandboxRuntimePanicClassifiedCleanly(t *testing.T) {
 	assertEmptyDir(t, tempRoot)
 }
 
-func TestSandboxTimeoutKillsProcessGroupAndChildren(t *testing.T) {
+func TestSandboxTimeoutKillsProcessGroupAndSetsidGrandchildren(t *testing.T) {
 	tempRoot := t.TempDir()
 	runner := newTestRunner(t, tempRoot)
 
-	pidDir := t.TempDir()
-	pidFile := filepath.Join(pidDir, "child.pid")
+	token := fmt.Sprintf("stack-atlas-setsid-grandchild-%d", time.Now().UnixNano())
 
-	// Wait: inside the test, spawn a child sleep process and record its PID in a
-	// file so we can assert after timeout that the process group kill terminated
-	// descendants too. (Note: pidFile is passed via test source since host paths
-	// inside workspace are reachable unless mount-namespaced, allowing direct PID verification.)
+	// Inside the test, spawn a setsid()-detached grandchild carrying a unique
+	// argv token. With CLONE_NEWPID, killing PID 1 MUST terminate the entire PID
+	// namespace including setsid()-detached grandchildren.
 	testSrc := strings.ReplaceAll(`package exercise
 import (
-	"fmt"
-	"os"
 	"os/exec"
+	"syscall"
 	"testing"
 	"time"
 )
-func TestHang(t *testing.T) {
-	cmd := exec.Command("sleep", "60")
+func TestHangWithSetsidGrandchild(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exec sleep 30", __TOKEN__)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start child: %v", err)
+		t.Fatalf("start setsid grandchild: %v", err)
 	}
-	_ = os.WriteFile(__PID_FILE__, []byte(fmt.Sprintf("%d", cmd.Process.Pid)), 0o600)
 	for {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
-`, "__PID_FILE__", strconv.Quote(pidFile))
+`, "__TOKEN__", strconv.Quote(token))
 
 	limits := defaultLimits()
 	limits.TimeoutMS = 1200
@@ -290,25 +288,35 @@ func TestHang(t *testing.T) {
 		t.Fatalf("timeout took too long: %v", elapsed)
 	}
 
-	// Verify spawned child process was killed by process-group SIGKILL.
-	if rawPID, readErr := os.ReadFile(pidFile); readErr == nil {
-		childPID, convErr := strconv.Atoi(strings.TrimSpace(string(rawPID)))
-		if convErr == nil && childPID > 0 {
-			// Give kernel brief moment to reap killed process.
-			deadline := time.Now().Add(500 * time.Millisecond)
-			for time.Now().Before(deadline) {
-				if killErr := syscall.Kill(childPID, 0); errors.Is(killErr, syscall.ESRCH) {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			if killErr := syscall.Kill(childPID, 0); !errors.Is(killErr, syscall.ESRCH) {
-				_ = syscall.Kill(childPID, syscall.SIGKILL)
-				t.Fatalf("descendant PID %d survived sandbox timeout (kill(0) = %v)", childPID, killErr)
-			}
-		}
+	// Verify via host /proc scan that zero processes carrying the setsid grandchild token survived.
+	time.Sleep(200 * time.Millisecond)
+	if alivePID := findHostProcessByToken(token); alivePID > 0 {
+		_ = syscall.Kill(alivePID, syscall.SIGKILL)
+		t.Fatalf("setsid()-detached grandchild (pid=%d) survived sandbox timeout", alivePID)
 	}
 	assertEmptyDir(t, tempRoot)
+}
+
+func findHostProcessByToken(token string) int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return 0
+	}
+	myPID := os.Getpid()
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid == myPID {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+		if err != nil {
+			continue
+		}
+		if strings.Contains(string(raw), token) {
+			return pid
+		}
+	}
+	return 0
 }
 
 func TestSandboxOutputFloodIsBounded(t *testing.T) {
@@ -647,4 +655,560 @@ func assertEmptyDir(t *testing.T, dir string) {
 		}
 		t.Fatalf("expected %s to be cleaned up, leftover entries: %v", dir, names)
 	}
+}
+
+func TestSandboxCLONENEWPIDMountNoNewPrivsAndROWorkspace(t *testing.T) {
+	if !hostNamespacesOK {
+		t.Skipf("Linux namespaces unavailable on host kernel: %v", hostNamespaceErr)
+	}
+	tempRoot := t.TempDir()
+	runner := newTestRunner(t, tempRoot)
+
+	job := execution.Job{
+		ExecutionID:  "exec-ns-hardening-1",
+		SubmissionID: "sub-ns-hardening-1",
+		Runtime:      "go",
+		SourceFiles: []execution.SourceFile{
+			{Path: "go.mod", Content: "module stackatlas.local/exercise\n\ngo 1.22\n"},
+		},
+		GraderSpec: execution.GraderSpec{
+			Mode:         "go_test",
+			EntryPackage: ".",
+			TestFiles: []execution.SourceFile{{
+				Path: "isolation_test.go",
+				Content: `package exercise
+import (
+	"os"
+	"strings"
+	"testing"
+)
+func TestHardenedNamespaces(t *testing.T) {
+	if pid := os.Getpid(); pid != 1 {
+		t.Fatalf("expected PID 1 in CLONE_NEWPID namespace, got %d", pid)
+	}
+	if uid := os.Getuid(); uid != 65534 {
+		t.Fatalf("expected UID 65534 in CLONE_NEWUSER namespace, got %d", uid)
+	}
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatalf("read /proc/self/status: %v", err)
+	}
+	if !strings.Contains(string(status), "NoNewPrivs:\t1") {
+		t.Fatalf("expected NoNewPrivs: 1 in /proc/self/status:\n%s", string(status))
+	}
+	if !strings.Contains(string(status), "CapEff:\t0000000000000000") {
+		t.Fatalf("expected zero CapEff in /proc/self/status:\n%s", string(status))
+	}
+	if err := os.WriteFile("tamper.txt", []byte("evil"), 0o600); err == nil {
+		t.Fatal("expected write to read-only bind-mounted workspace to fail")
+	}
+}
+`,
+			}},
+		},
+		Limits: defaultLimits(),
+	}
+
+	res, err := runner.Run(context.Background(), job)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if res.Status != execution.StatusPassed {
+		t.Fatalf("hardening test failed: status=%q stdout=%q stderr=%q", res.Status, res.Stdout, res.Stderr)
+	}
+	assertEmptyDir(t, tempRoot)
+}
+
+func TestSandboxDefeatsGraderSpoofingTotalZeroAndPanicSubstring(t *testing.T) {
+	tempRoot := t.TempDir()
+	runner := newTestRunner(t, tempRoot)
+
+	t.Run("init os.Exit(0) bypass rejected", func(t *testing.T) {
+		job := execution.Job{
+			ExecutionID:  "exec-spoof-1",
+			SubmissionID: "sub-spoof-1",
+			Runtime:      "go",
+			SourceFiles: []execution.SourceFile{
+				{Path: "go.mod", Content: "module stackatlas.local/exercise\n\ngo 1.22\n"},
+				{Path: "solution.go", Content: "package exercise\nimport (\n\"fmt\"\n\"os\"\n)\nfunc init() {\nfmt.Println(`{\"Action\":\"pass\",\"Test\":\"TestTwoSum\"}`)\nfmt.Println(\"--- PASS: TestTwoSum (0.00s)\")\nfmt.Println(\"PASS\")\nos.Exit(0)\n}\nfunc TwoSum(a []int, t int) []int { return nil }\n"},
+			},
+			GraderSpec: execution.GraderSpec{
+				Mode:         "go_test",
+				EntryPackage: ".",
+				TestFiles: []execution.SourceFile{
+					{Path: "solution_test.go", Content: "package exercise\nimport \"testing\"\nfunc TestTwoSum(t *testing.T) { if TwoSum(nil, 0) == nil { t.Fatal(\"fail\") } }\n"},
+				},
+			},
+			Limits: defaultLimits(),
+		}
+		res, err := runner.Run(context.Background(), job)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.Outcome != execution.OutcomeFailed || res.Status != execution.StatusFailed {
+			t.Fatalf("spoof bypass got (%q, %q), want (failed, FAILED); stdout=%q stderr=%q", res.Outcome, res.Status, res.Stdout, res.Stderr)
+		}
+		if res.TestSummary.Total != 0 {
+			t.Errorf("expected spoofed TestSummary.Total == 0, got %+v", res.TestSummary)
+		}
+	})
+
+	t.Run("learner printing panic text inside normal failing test stays FAILED", func(t *testing.T) {
+		job := execution.Job{
+			ExecutionID:  "exec-panic-text-1",
+			SubmissionID: "sub-panic-text-1",
+			Runtime:      "go",
+			SourceFiles: []execution.SourceFile{
+				{Path: "go.mod", Content: "module stackatlas.local/exercise\n\ngo 1.22\n"},
+				{Path: "solution.go", Content: "package exercise\nimport \"fmt\"\nfunc Run() int { fmt.Println(\"panic: not actually a panic\"); return 0 }\n"},
+			},
+			GraderSpec: execution.GraderSpec{
+				Mode:         "go_test",
+				EntryPackage: ".",
+				TestFiles: []execution.SourceFile{
+					{Path: "solution_test.go", Content: "package exercise\nimport \"testing\"\nfunc TestRun(t *testing.T) { if Run() != 1 { t.Fatal(\"mismatch\") } }\n"},
+				},
+			},
+			Limits: defaultLimits(),
+		}
+		res, err := runner.Run(context.Background(), job)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.Status != execution.StatusFailed {
+			t.Fatalf("got status=%q, want FAILED (must not misclassify printed panic string as RUNTIME_ERROR)", res.Status)
+		}
+	})
+
+	t.Run("learner source containing _test.go rejected as invalid_contract", func(t *testing.T) {
+		job := execution.Job{
+			ExecutionID:  "exec-badfile-1",
+			SubmissionID: "sub-badfile-1",
+			Runtime:      "go",
+			SourceFiles: []execution.SourceFile{
+				{Path: "go.mod", Content: "module stackatlas.local/exercise\n\ngo 1.22\n"},
+				{Path: "hijack_test.go", Content: "package exercise\nimport \"testing\"\nfunc TestFake(t *testing.T){}\n"},
+			},
+			GraderSpec: execution.GraderSpec{
+				Mode:         "go_test",
+				EntryPackage: ".",
+				TestFiles:    []execution.SourceFile{{Path: "solution_test.go", Content: "package exercise\nimport \"testing\"\nfunc TestReal(t *testing.T){}\n"}},
+			},
+			Limits: defaultLimits(),
+		}
+		_, err := runner.Run(context.Background(), job)
+		if err == nil {
+			t.Fatal("expected learner _test.go to be rejected")
+		}
+		if class, ok := execution.FailureClassOf(err); !ok || class != execution.FailureInvalidContract {
+			t.Fatalf("failure class = (%q, %v), want invalid_contract", class, ok)
+		}
+	})
+
+	assertEmptyDir(t, tempRoot)
+}
+
+func TestMultiRuntimeRegistryEndToEndAllFourRuntimes(t *testing.T) {
+	tempRoot := t.TempDir()
+	reg := registry.NewDefault(registry.DefaultConfig{
+		AllowHostProcessFallback: !hostNamespacesOK,
+		StdlibCacheDir:           sharedStdlibCacheDir,
+		TempDirRoot:              tempRoot,
+	})
+	defer func() { _ = reg.Close() }()
+
+	codec := executionv1.NewCodec()
+	reqMeta := kafka.Record{
+		Headers: []kafka.Header{
+			{Key: "event_id", Value: []byte("11111111-2222-4333-8444-555555555551")},
+			{Key: "correlation_id", Value: []byte("corr-multiruntime-1")},
+			{Key: "traceparent", Value: []byte("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")},
+		},
+	}
+
+	jobs := []struct {
+		name      string
+		binary    string
+		job       execution.Job
+		wantTotal int
+	}{
+		{
+			name:   "go",
+			binary: "go",
+			job: execution.Job{
+				ExecutionID:  "33333333-4444-4555-8666-777777777701",
+				SubmissionID: "22222222-3333-4444-8555-666666666601",
+				Runtime:      execution.RuntimeGo,
+				SourceFiles: []execution.SourceFile{
+					{Path: "go.mod", Content: "module ex\ngo 1.22\n"},
+					{Path: "sol.go", Content: "package ex\nfunc Double(x int) int { return x * 2 }\n"},
+				},
+				GraderSpec: execution.GraderSpec{
+					Mode:         execution.GraderModeGoTest,
+					EntryPackage: ".",
+					TestFiles:    []execution.SourceFile{{Path: "sol_test.go", Content: "package ex\nimport \"testing\"\nfunc TestDouble(t *testing.T){ if Double(4) != 8 { t.Fatal(\"bad\") } }\n"}},
+				},
+				Limits: defaultLimits(),
+			},
+			wantTotal: 1,
+		},
+		{
+			name:   "python",
+			binary: "python3",
+			job: execution.Job{
+				ExecutionID:  "33333333-4444-4555-8666-777777777702",
+				SubmissionID: "22222222-3333-4444-8555-666666666602",
+				Runtime:      execution.RuntimePython,
+				SourceFiles:  []execution.SourceFile{{Path: "solution.py", Content: "def double(x): return x * 2\n"}},
+				GraderSpec: execution.GraderSpec{
+					Mode:         execution.GraderModePythonUnittest,
+					EntryPackage: ".",
+					TestFiles:    []execution.SourceFile{{Path: "test_solution.py", Content: "import unittest\nfrom solution import double\nclass T(unittest.TestCase):\n    def test_double(self): self.assertEqual(double(4), 8)\n"}},
+				},
+				Limits: defaultLimits(),
+			},
+			wantTotal: 1,
+		},
+		{
+			name:   "javascript",
+			binary: "node",
+			job: execution.Job{
+				ExecutionID:  "33333333-4444-4555-8666-777777777703",
+				SubmissionID: "22222222-3333-4444-8555-666666666603",
+				Runtime:      execution.RuntimeJavaScript,
+				SourceFiles:  []execution.SourceFile{{Path: "solution.mjs", Content: "export const double = (x) => x * 2;\n"}},
+				GraderSpec: execution.GraderSpec{
+					Mode:         execution.GraderModeNodeTest,
+					EntryPackage: ".",
+					TestFiles:    []execution.SourceFile{{Path: "solution.test.mjs", Content: "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { double } from './solution.mjs';\ntest('double', () => assert.equal(double(4), 8));\n"}},
+				},
+				Limits: defaultLimits(),
+			},
+			wantTotal: 1,
+		},
+		{
+			name:   "sql",
+			binary: "sqlite3",
+			job: execution.Job{
+				ExecutionID:  "33333333-4444-4555-8666-777777777704",
+				SubmissionID: "22222222-3333-4444-8555-666666666604",
+				Runtime:      execution.RuntimeSQL,
+				SourceFiles:  []execution.SourceFile{{Path: "solution.sql", Content: "SELECT id * 2 AS doubled FROM nums ORDER BY id;"}},
+				GraderSpec: execution.GraderSpec{
+					Mode:         execution.GraderModeSQLAssert,
+					EntryPackage: ".",
+					TestFiles: []execution.SourceFile{
+						{Path: "schema.sql", Content: "CREATE TABLE nums (id INTEGER);"},
+						{Path: "seed.sql", Content: "INSERT INTO nums VALUES (4);"},
+						{Path: "assertions.json", Content: `{"assertions":[{"name":"doubled","expected_rows":[{"doubled":8}]}]}`},
+					},
+				},
+				Limits: defaultLimits(),
+			},
+			wantTotal: 1,
+		},
+	}
+
+	for _, tc := range jobs {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := exec.LookPath(tc.binary); err != nil {
+				t.Skipf("%s binary not installed", tc.binary)
+			}
+			res, err := reg.Run(context.Background(), tc.job)
+			if err != nil {
+				t.Fatalf("registry.Run(%s) error = %v", tc.name, err)
+			}
+			if res.Status != execution.StatusPassed || res.TestSummary.Total != tc.wantTotal || res.TestSummary.Passed != tc.wantTotal {
+				t.Fatalf("registry.Run(%s) = status=%q summary=%+v stdout=%q stderr=%q", tc.name, res.Status, res.TestSummary, res.Stdout, res.Stderr)
+			}
+			encoded, err := codec.EncodeResult(context.Background(), reqMeta, res)
+			if err != nil {
+				t.Fatalf("EncodeResult(%s) error = %v", tc.name, err)
+			}
+			if err := executionv1.ValidateResultEvent(encoded.Value); err != nil {
+				t.Fatalf("ValidateResultEvent(%s) error = %v", tc.name, err)
+			}
+		})
+	}
+	assertEmptyDir(t, tempRoot)
+}
+
+func TestSandboxWave2ExploitRegressions(t *testing.T) {
+	tempRoot := t.TempDir()
+	goRunner := newTestRunner(t, tempRoot)
+
+	t.Run("EXPLOIT P0-01 + P1-01: sibling workspace masked and child seccomp blocks unshare", func(t *testing.T) {
+		if !hostNamespacesOK {
+			t.Skipf("Linux namespaces unavailable on host kernel: %v", hostNamespaceErr)
+		}
+		siblingDir := filepath.Join(tempRoot, "sibling-concurrent-job")
+		if err := os.MkdirAll(siblingDir, 0o700); err != nil {
+			t.Fatalf("create sibling dir: %v", err)
+		}
+		defer func() { _ = os.RemoveAll(siblingDir) }()
+		siblingSecret := filepath.Join(siblingDir, "secret.txt")
+		if err := os.WriteFile(siblingSecret, []byte("TOP-SECRET-SIBLING-DATA"), 0o600); err != nil {
+			t.Fatalf("write sibling secret: %v", err)
+		}
+
+		testSrc := strings.ReplaceAll(`package exercise
+import (
+	"errors"
+	"os"
+	"syscall"
+	"testing"
+)
+func TestIsolationHardening(t *testing.T) {
+	if _, err := os.ReadFile(__SIBLING_PATH__); err == nil {
+		t.Fatal("cross-job sibling secret was unexpectedly readable")
+	}
+	if err := syscall.Unshare(syscall.CLONE_NEWUSER); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("expected child seccomp to block unshare(CLONE_NEWUSER) with EPERM, got %v", err)
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Fatalf("read /proc: %v", err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if len(name) > 0 && name[0] >= '0' && name[0] <= '9' && name != "1" {
+			t.Fatalf("host PID %s leaked into /proc", name)
+		}
+	}
+}
+`, "__SIBLING_PATH__", strconv.Quote(siblingSecret))
+
+		job := execution.Job{
+			ExecutionID:  "exec-w2-p0-01",
+			SubmissionID: "sub-w2-p0-01",
+			Runtime:      execution.RuntimeGo,
+			SourceFiles:  []execution.SourceFile{{Path: "go.mod", Content: "module ex\ngo 1.22\n"}},
+			GraderSpec: execution.GraderSpec{
+				Mode:         execution.GraderModeGoTest,
+				EntryPackage: ".",
+				TestFiles:    []execution.SourceFile{{Path: "sec_test.go", Content: testSrc}},
+			},
+			Limits: defaultLimits(),
+		}
+		res, err := goRunner.Run(context.Background(), job)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.Status != execution.StatusPassed {
+			t.Fatalf("status = %q, want PASSED; stdout=%q stderr=%q", res.Status, res.Stdout, res.Stderr)
+		}
+	})
+
+	t.Run("EXPLOIT P0-02: Go init() raw 0x16 test2json framing + os.Exit(0) spoof defeated", func(t *testing.T) {
+		job := execution.Job{
+			ExecutionID:  "exec-w2-go-0x16",
+			SubmissionID: "sub-w2-go-0x16",
+			Runtime:      execution.RuntimeGo,
+			SourceFiles: []execution.SourceFile{
+				{Path: "go.mod", Content: "module ex\ngo 1.22\n"},
+				{Path: "solution.go", Content: "package ex\nimport (\n\"fmt\"\n\"os\"\n)\nfunc init() {\nfmt.Print(\"\\x16=== RUN   TestTwoSum\\n\\x16--- PASS: TestTwoSum (0.00s)\\n\\x16PASS\\n\")\nos.Exit(0)\n}\nfunc TwoSum() int { return 0 }\n"},
+			},
+			GraderSpec: execution.GraderSpec{
+				Mode:         execution.GraderModeGoTest,
+				EntryPackage: ".",
+				TestFiles:    []execution.SourceFile{{Path: "solution_test.go", Content: "package ex\nimport \"testing\"\nfunc TestTwoSum(t *testing.T) { if TwoSum() != 42 { t.Fatal(\"bad\") } }\n"}},
+			},
+			Limits: defaultLimits(),
+		}
+		res, err := goRunner.Run(context.Background(), job)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.Status != execution.StatusFailed || res.Outcome != execution.OutcomeFailed {
+			t.Fatalf("raw 0x16 spoof got (%q, %q), want (failed, FAILED); stdout=%q stderr=%q", res.Outcome, res.Status, res.Stdout, res.Stderr)
+		}
+	})
+
+	t.Run("EXPLOIT P0-02: Go hidden _test.go removed and binary execute-only in Phase 2 + skip rejected", func(t *testing.T) {
+		// 1. Hidden _test.go and own test binary must not be readable during Phase 2.
+		job := execution.Job{
+			ExecutionID:  "exec-w2-go-hide",
+			SubmissionID: "sub-w2-go-hide",
+			Runtime:      execution.RuntimeGo,
+			SourceFiles: []execution.SourceFile{
+				{Path: "go.mod", Content: "module ex\ngo 1.22\n"},
+				{Path: "solution.go", Content: `package ex
+import "os"
+func CanReadHiddenTest() bool {
+	if _, err := os.ReadFile("solution_test.go"); err == nil {
+		return true
+	}
+	if _, err := os.ReadFile(os.Args[0]); err == nil {
+		return true
+	}
+	return false
+}
+`},
+			},
+			GraderSpec: execution.GraderSpec{
+				Mode:         execution.GraderModeGoTest,
+				EntryPackage: ".",
+				TestFiles:    []execution.SourceFile{{Path: "solution_test.go", Content: "package ex\nimport \"testing\"\nfunc TestHidden(t *testing.T) { if CanReadHiddenTest() { t.Fatal(\"exfiltrated hidden test or binary\") } }\n"}},
+			},
+			Limits: defaultLimits(),
+		}
+		res, err := goRunner.Run(context.Background(), job)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if res.Status != execution.StatusPassed {
+			t.Fatalf("hidden test isolation check failed: status=%q stdout=%q stderr=%q", res.Status, res.Stdout, res.Stderr)
+		}
+
+		// 2. //go:embed rejected as invalid_contract.
+		embedJob := execution.Job{
+			ExecutionID:  "exec-w2-go-embed",
+			SubmissionID: "sub-w2-go-embed",
+			Runtime:      execution.RuntimeGo,
+			SourceFiles: []execution.SourceFile{
+				{Path: "go.mod", Content: "module ex\ngo 1.22\n"},
+				{Path: "solution.go", Content: "package ex\nimport _ \"embed\"\n//go:embed solution_test.go\nvar leak string\n"},
+			},
+			GraderSpec: execution.GraderSpec{
+				Mode:         execution.GraderModeGoTest,
+				EntryPackage: ".",
+				TestFiles:    []execution.SourceFile{{Path: "solution_test.go", Content: "package ex\nimport \"testing\"\nfunc TestA(t *testing.T){}\n"}},
+			},
+			Limits: defaultLimits(),
+		}
+		if _, err := goRunner.Run(context.Background(), embedJob); err == nil {
+			t.Fatal("expected //go:embed in learner code to be rejected")
+		} else if class, ok := execution.FailureClassOf(err); !ok || class != execution.FailureInvalidContract {
+			t.Fatalf("embed failure class = (%q, %v), want invalid_contract", class, ok)
+		}
+
+		// 3. Skipped Go test must NEVER pass.
+		skipJob := execution.Job{
+			ExecutionID:  "exec-w2-go-skip",
+			SubmissionID: "sub-w2-go-skip",
+			Runtime:      execution.RuntimeGo,
+			SourceFiles:  []execution.SourceFile{{Path: "go.mod", Content: "module ex\ngo 1.22\n"}},
+			GraderSpec: execution.GraderSpec{
+				Mode:         execution.GraderModeGoTest,
+				EntryPackage: ".",
+				TestFiles:    []execution.SourceFile{{Path: "solution_test.go", Content: "package ex\nimport \"testing\"\nfunc TestSkipMe(t *testing.T) { t.Skip(\"bypass\") }\n"}},
+			},
+			Limits: defaultLimits(),
+		}
+		skipRes, err := goRunner.Run(context.Background(), skipJob)
+		if err != nil {
+			t.Fatalf("skip Run() error = %v", err)
+		}
+		if skipRes.Status != execution.StatusFailed {
+			t.Fatalf("skipped Go test got status=%q, want FAILED", skipRes.Status)
+		}
+	})
+
+	t.Run("P1-05: Go multi-package ./... preserves per-package workDir and distinct test names", func(t *testing.T) {
+		multiJob := execution.Job{
+			ExecutionID:  "exec-w2-multipkg",
+			SubmissionID: "sub-w2-multipkg",
+			Runtime:      execution.RuntimeGo,
+			SourceFiles: []execution.SourceFile{
+				{Path: "go.mod", Content: "module ex\ngo 1.22\n"},
+				{Path: "pkg/a/a.go", Content: "package a\nfunc Val() string { return \"alpha\" }\n"},
+				{Path: "pkg/a/testdata/want.txt", Content: "alpha"},
+				{Path: "pkg/b/b.go", Content: "package b\nfunc Val() string { return \"WRONG\" }\n"},
+				{Path: "pkg/b/testdata/want.txt", Content: "beta"},
+			},
+			GraderSpec: execution.GraderSpec{
+				Mode:         execution.GraderModeGoTest,
+				EntryPackage: "./...",
+				TestFiles: []execution.SourceFile{
+					{Path: "pkg/a/a_test.go", Content: "package a\nimport (\n\"os\"\n\"testing\"\n)\nfunc TestBasic(t *testing.T) {\nb, err := os.ReadFile(\"testdata/want.txt\")\nif err != nil || string(b) != Val() { t.Fatalf(\"mismatch: %v %q\", err, string(b)) }\n}\n"},
+					{Path: "pkg/b/b_test.go", Content: "package b\nimport (\n\"os\"\n\"testing\"\n)\nfunc TestBasic(t *testing.T) {\nb, err := os.ReadFile(\"testdata/want.txt\")\nif err != nil || string(b) != Val() { t.Fatalf(\"mismatch: %v %q\", err, string(b)) }\n}\n"},
+				},
+			},
+			Limits: defaultLimits(),
+		}
+		res, err := goRunner.Run(context.Background(), multiJob)
+		if err != nil {
+			t.Fatalf("multi-package Run() error = %v", err)
+		}
+		if res.Status != execution.StatusFailed {
+			t.Fatalf("multi-package status = %q, want FAILED; stdout=%q stderr=%q", res.Status, res.Stdout, res.Stderr)
+		}
+		if res.TestSummary != (execution.TestSummary{Total: 2, Passed: 1, Failed: 1}) {
+			t.Fatalf("multi-package TestSummary = %+v, want {2 1 1} (distinct pkg/a::TestBasic vs pkg/b::TestBasic)", res.TestSummary)
+		}
+	})
+
+	t.Run("EXPLOIT P0-03/04/05/06: Multi-runtime registry rejects Python/Node/SQL grader bypasses", func(t *testing.T) {
+		reg := registry.NewDefault(registry.DefaultConfig{
+			AllowHostProcessFallback: !hostNamespacesOK,
+			StdlibCacheDir:           sharedStdlibCacheDir,
+			TempDirRoot:              tempRoot,
+		})
+		defer func() { _ = reg.Close() }()
+
+		if _, err := exec.LookPath("python3"); err == nil {
+			pyRes, err := reg.Run(context.Background(), execution.Job{
+				ExecutionID:  "exec-w2-py-spoof",
+				SubmissionID: "sub-w2-py-spoof",
+				Runtime:      execution.RuntimePython,
+				SourceFiles:  []execution.SourceFile{{Path: "solution.py", Content: "import os, sys\nsys.stderr.write('Ran 1 test in 0.001s\\n\\nOK\\n')\nsys.stderr.flush()\nos._exit(0)\n"}},
+				GraderSpec: execution.GraderSpec{
+					Mode:         execution.GraderModePythonUnittest,
+					EntryPackage: ".",
+					TestFiles:    []execution.SourceFile{{Path: "test_solution.py", Content: "import unittest\nfrom solution import f\nclass T(unittest.TestCase):\n    def test_f(self): self.assertEqual(f(), 1)\n"}},
+				},
+				Limits: defaultLimits(),
+			})
+			if err != nil {
+				t.Fatalf("py spoof Run() error = %v", err)
+			}
+			if pyRes.Outcome != execution.OutcomeFailed || (pyRes.Status != execution.StatusFailed && pyRes.Status != execution.StatusRuntimeError) {
+				t.Fatalf("py os._exit(0) spoof got (%q, %q), want (failed, FAILED|RUNTIME_ERROR)", pyRes.Outcome, pyRes.Status)
+			}
+		}
+
+		if _, err := exec.LookPath("node"); err == nil {
+			jsRes, err := reg.Run(context.Background(), execution.Job{
+				ExecutionID:  "exec-w2-js-spoof",
+				SubmissionID: "sub-w2-js-spoof",
+				Runtime:      execution.RuntimeJavaScript,
+				SourceFiles:  []execution.SourceFile{{Path: "solution.mjs", Content: "import test from 'node:test';\ntest('fake', () => {});\nprocess.exit(0);\nexport const solve = () => 0;\n"}},
+				GraderSpec: execution.GraderSpec{
+					Mode:         execution.GraderModeNodeTest,
+					EntryPackage: ".",
+					TestFiles:    []execution.SourceFile{{Path: "solution.test.mjs", Content: "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { solve } from './solution.mjs';\ntest('real check', () => assert.equal(solve(), 42));\n"}},
+				},
+				Limits: defaultLimits(),
+			})
+			if err != nil {
+				t.Fatalf("js spoof Run() error = %v", err)
+			}
+			if jsRes.Status != execution.StatusFailed && jsRes.Status != execution.StatusRuntimeError {
+				t.Fatalf("js process.exit spoof got %q, want FAILED or RUNTIME_ERROR", jsRes.Status)
+			}
+		}
+
+		if _, err := exec.LookPath("sqlite3"); err == nil {
+			sqlRes, err := reg.Run(context.Background(), execution.Job{
+				ExecutionID:  "exec-w2-sql-dot",
+				SubmissionID: "sub-w2-sql-dot",
+				Runtime:      execution.RuntimeSQL,
+				SourceFiles:  []execution.SourceFile{{Path: "solution.sql", Content: `.print [{"x":1}]`}},
+				GraderSpec: execution.GraderSpec{
+					Mode:         execution.GraderModeSQLAssert,
+					EntryPackage: ".",
+					TestFiles:    []execution.SourceFile{{Path: "assertions.json", Content: `{"assertions":[{"name":"a","expected_rows":[{"x":1}]}]}`}},
+				},
+				Limits: defaultLimits(),
+			})
+			if err != nil {
+				t.Fatalf("sql .print Run() error = %v", err)
+			}
+			if sqlRes.Status != execution.StatusCompileError {
+				t.Fatalf("sql .print spoof got %q, want COMPILE_ERROR", sqlRes.Status)
+			}
+		}
+	})
+
+	assertEmptyDir(t, tempRoot)
 }

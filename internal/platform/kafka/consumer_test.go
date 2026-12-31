@@ -75,8 +75,9 @@ func (c testCommitter) Commit(_ context.Context, request Record) error {
 	return c.services.commitErr
 }
 
-func newTestConsumer(t *testing.T, services *testServices) *Consumer {
+func newTestConsumer(t *testing.T, services *testServices, opts ...ConsumerOption) *Consumer {
 	t.Helper()
+	allOpts := append([]ConsumerOption{WithPublishRetry(1, time.Millisecond)}, opts...)
 	consumer, err := NewConsumer(
 		testDecoder{services},
 		testRunner{services},
@@ -84,6 +85,7 @@ func newTestConsumer(t *testing.T, services *testServices) *Consumer {
 		testResultPublisher{services},
 		testQuarantinePublisher{services},
 		testCommitter{services},
+		allOpts...,
 	)
 	if err != nil {
 		t.Fatalf("NewConsumer() error = %v", err)
@@ -226,15 +228,22 @@ func TestHandleLeavesTransientRunnerFailureUncommitted(t *testing.T) {
 	}
 }
 
-func TestHandleQuarantinesPermanentRunnerFailure(t *testing.T) {
+func TestHandleQuarantinesPermanentRunnerFailureAndEmitsSystemErrorResult(t *testing.T) {
 	services := validServices()
 	services.runErr, _ = execution.NewFailureError(execution.FailurePermanentPlatform, errors.New("runtime image missing"))
 	consumer := newTestConsumer(t, services)
 	if err := consumer.Handle(context.Background(), testRecord()); err != nil {
 		t.Fatalf("Handle() error = %v", err)
 	}
-	if got, want := services.events, []string{"decode", "run", "quarantine", "commit"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("events = %v, want %v", got, want)
+	wantEvents := []string{"decode", "run", "quarantine", "encode", "publish-result", "commit"}
+	if got := services.events; !reflect.DeepEqual(got, wantEvents) {
+		t.Fatalf("events = %v, want %v", got, wantEvents)
+	}
+	if services.encodedResult.Status != execution.StatusSystemError || services.encodedResult.Outcome != execution.OutcomeFailed {
+		t.Fatalf("encoded terminal result = (%q, %q), want (SYSTEM_ERROR, failed)", services.encodedResult.Status, services.encodedResult.Outcome)
+	}
+	if services.encodedResult.SubmissionID != services.job.SubmissionID || services.encodedResult.ExecutionID != services.job.ExecutionID {
+		t.Errorf("terminal SYSTEM_ERROR result lost job IDs: %+v", services.encodedResult)
 	}
 }
 
@@ -342,6 +351,7 @@ func TestHandleIdempotencyDeduplicatesCompletedAndAllowsRetryAfterPublishFailure
 		testQuarantinePublisher{services},
 		testCommitter{services},
 		WithIdempotencyGuard(guard),
+		WithPublishRetry(1, time.Millisecond),
 	)
 	if err != nil {
 		t.Fatalf("NewConsumer() error = %v", err)
@@ -392,6 +402,7 @@ func TestHandleIdempotencyInFlightRejectsWithoutCommit(t *testing.T) {
 		testQuarantinePublisher{services},
 		testCommitter{services},
 		WithIdempotencyGuard(guard),
+		WithPublishRetry(1, time.Millisecond),
 	)
 	if err != nil {
 		t.Fatalf("NewConsumer() error = %v", err)
@@ -403,5 +414,196 @@ func TestHandleIdempotencyInFlightRejectsWithoutCommit(t *testing.T) {
 	}
 	if got, want := services.events, []string{"decode"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
+type flakyPublisher struct {
+	failuresRemaining int
+	calls             int
+	events            *[]string
+}
+
+func (p *flakyPublisher) Publish(context.Context, Record) error {
+	p.calls++
+	*p.events = append(*p.events, "publish-result")
+	if p.failuresRemaining > 0 {
+		p.failuresRemaining--
+		return failure(execution.FailureTransientPlatform, errors.New("temporary broker blip"))
+	}
+	return nil
+}
+
+func TestHandleRetriesTransientPublishWithoutRerunningSandbox(t *testing.T) {
+	services := validServices()
+	pub := &flakyPublisher{failuresRemaining: 2, events: &services.events}
+	var observedWait time.Duration
+	consumer, err := NewConsumer(
+		testDecoder{services},
+		testRunner{services},
+		testEncoder{services},
+		pub,
+		testQuarantinePublisher{services},
+		testCommitter{services},
+		WithPublishRetry(4, time.Millisecond),
+		WithQueueWaitObserver(func(d time.Duration) { observedWait = d }),
+	)
+	if err != nil {
+		t.Fatalf("NewConsumer() error = %v", err)
+	}
+	req := testRecord()
+	req.Timestamp = time.Now().Add(-50 * time.Millisecond)
+
+	if err := consumer.Handle(context.Background(), req); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	wantEvents := []string{"decode", "run", "encode", "publish-result", "publish-result", "publish-result", "commit"}
+	if !reflect.DeepEqual(services.events, wantEvents) {
+		t.Fatalf("events = %v, want %v (sandbox must run only ONCE)", services.events, wantEvents)
+	}
+	if observedWait <= 0 {
+		t.Errorf("expected positive observed queue wait, got %v", observedWait)
+	}
+}
+
+func TestHandleWithStateDualPublishIsIdempotentAcrossPartialFailures(t *testing.T) {
+	// Scenario 1 (P1-03): permanent runner failure -> DLQ succeeds, StatusSystemError
+	// publish fails transiently -> retry MUST NOT re-run sandbox or emit a second DLQ!
+	services := validServices()
+	services.runErr, _ = execution.NewFailureError(execution.FailurePermanentPlatform, errors.New("sandbox exploded"))
+	services.resultErr = failure(execution.FailureTransientPlatform, errors.New("result broker blip"))
+	consumer := newTestConsumer(t, services)
+	req := testRecord()
+	state := &ProcessingState{}
+
+	if err := consumer.HandleWithState(context.Background(), req, state); execution.PolicyFor(err) != execution.PolicyRetry {
+		t.Fatalf("attempt 1 policy = %q, want retry", execution.PolicyFor(err))
+	}
+	want1 := []string{"decode", "run", "quarantine", "encode", "publish-result"}
+	if !reflect.DeepEqual(services.events, want1) {
+		t.Fatalf("attempt 1 events = %v, want %v", services.events, want1)
+	}
+
+	// Attempt 2: StatusSystemError publish succeeds, commit fails transiently.
+	services.events = nil
+	services.resultErr = nil
+	services.commitErr = failure(execution.FailureTransientPlatform, errors.New("commit blip"))
+	if err := consumer.HandleWithState(context.Background(), req, state); execution.PolicyFor(err) != execution.PolicyRetry {
+		t.Fatalf("attempt 2 policy = %q, want retry", execution.PolicyFor(err))
+	}
+	want2 := []string{"encode", "publish-result", "commit"}
+	if !reflect.DeepEqual(services.events, want2) {
+		t.Fatalf("attempt 2 events = %v, want %v (must NOT re-run or re-quarantine)", services.events, want2)
+	}
+
+	// Attempt 3: commit succeeds -> must ONLY commit, zero duplicate publishes!
+	services.events = nil
+	services.commitErr = nil
+	if err := consumer.HandleWithState(context.Background(), req, state); err != nil {
+		t.Fatalf("attempt 3 HandleWithState() error = %v", err)
+	}
+	want3 := []string{"commit"}
+	if !reflect.DeepEqual(services.events, want3) {
+		t.Fatalf("attempt 3 events = %v, want %v (must ONLY commit)", services.events, want3)
+	}
+
+	// Scenario 2: quarantine-only invalid_contract where commit fails transiently ->
+	// retry MUST NOT publish a duplicate DLQ record.
+	badServices := validServices()
+	badServices.decodeErr = errors.New("bad json")
+	badServices.commitErr = failure(execution.FailureTransientPlatform, errors.New("commit blip"))
+	badConsumer := newTestConsumer(t, badServices)
+	badState := &ProcessingState{}
+	if err := badConsumer.HandleWithState(context.Background(), req, badState); execution.PolicyFor(err) != execution.PolicyRetry {
+		t.Fatalf("bad attempt 1 policy = %q, want retry", execution.PolicyFor(err))
+	}
+	badServices.events = nil
+	badServices.commitErr = nil
+	if err := badConsumer.HandleWithState(context.Background(), req, badState); err != nil {
+		t.Fatalf("bad attempt 2 error = %v", err)
+	}
+	if !reflect.DeepEqual(badServices.events, []string{"commit"}) {
+		t.Fatalf("bad attempt 2 events = %v, want [commit] (no duplicate DLQ)", badServices.events)
+	}
+}
+
+func TestExhaustTransientPublishesTransientExhaustedDLQAndSystemError(t *testing.T) {
+	services := validServices()
+	consumer := newTestConsumer(t, services)
+	req := testRecord()
+	state := &ProcessingState{}
+	state.setDecoded(services.job)
+
+	cause := failure(execution.FailureTransientPlatform, errors.New("persistent broker timeout"))
+	if err := consumer.ExhaustTransient(context.Background(), req, cause, state); err != nil {
+		t.Fatalf("ExhaustTransient() error = %v", err)
+	}
+	wantEvents := []string{"quarantine", "encode", "publish-result", "commit"}
+	if !reflect.DeepEqual(services.events, wantEvents) {
+		t.Fatalf("events = %v, want %v", services.events, wantEvents)
+	}
+	if class, ok := execution.FailureClassOf(services.quarantineCause); !ok || class != execution.FailureTransientExhausted {
+		t.Fatalf("quarantine cause class = (%q, %v), want %q", class, ok, execution.FailureTransientExhausted)
+	}
+	if services.encodedResult.Status != execution.StatusSystemError || services.encodedResult.Outcome != execution.OutcomeFailed {
+		t.Fatalf("terminal result = (%q, %q), want (SYSTEM_ERROR, failed)", services.encodedResult.Status, services.encodedResult.Outcome)
+	}
+}
+
+func TestHandleRunnerInvalidContractEmitsTerminalCompileErrorAndPreservesStatusOnRetry(t *testing.T) {
+	services := validServices()
+	services.runErr, _ = execution.NewFailureError(
+		execution.FailureInvalidContract,
+		errors.New(`source file "solution.go" contains forbidden Go compiler directive`),
+	)
+	services.resultErr = failure(execution.FailureTransientPlatform, errors.New("result broker blip"))
+	guard, err := NewIdempotencyGuard(8, time.Minute)
+	if err != nil {
+		t.Fatalf("NewIdempotencyGuard() error = %v", err)
+	}
+	consumer := newTestConsumer(t, services, WithIdempotencyGuard(guard))
+	req := testRecord()
+	state := &ProcessingState{}
+
+	// Attempt 1: DLQ succeeds, terminal COMPILE_ERROR publish fails transiently -> retryable.
+	if err := consumer.HandleWithState(context.Background(), req, state); execution.PolicyFor(err) != execution.PolicyRetry {
+		t.Fatalf("attempt 1 policy = %q, want retry", execution.PolicyFor(err))
+	}
+	want1 := []string{"decode", "run", "quarantine", "encode", "publish-result"}
+	if !reflect.DeepEqual(services.events, want1) {
+		t.Fatalf("attempt 1 events = %v, want %v", services.events, want1)
+	}
+	if services.encodedResult.Status != execution.StatusCompileError || services.encodedResult.Outcome != execution.OutcomeFailed || services.encodedResult.ExitCode != 1 {
+		t.Fatalf("attempt 1 terminal result = (%q, %q, exit=%d), want (COMPILE_ERROR, failed, exit=1)", services.encodedResult.Status, services.encodedResult.Outcome, services.encodedResult.ExitCode)
+	}
+
+	// Attempt 2: result publish recovers -> MUST emit COMPILE_ERROR (not SYSTEM_ERROR) without re-running or double-DLQing!
+	services.events = nil
+	services.resultErr = nil
+	if err := consumer.HandleWithState(context.Background(), req, state); err != nil {
+		t.Fatalf("attempt 2 HandleWithState() error = %v", err)
+	}
+	want2 := []string{"encode", "publish-result", "commit"}
+	if !reflect.DeepEqual(services.events, want2) {
+		t.Fatalf("attempt 2 events = %v, want %v", services.events, want2)
+	}
+	if services.encodedResult.Status != execution.StatusCompileError || services.encodedResult.Outcome != execution.OutcomeFailed || services.encodedResult.ExitCode != 1 {
+		t.Fatalf("attempt 2 terminal result = (%q, %q, exit=%d), want (COMPILE_ERROR, failed, exit=1)", services.encodedResult.Status, services.encodedResult.Outcome, services.encodedResult.ExitCode)
+	}
+	if services.encodedResult.SubmissionID != services.job.SubmissionID || services.encodedResult.ExecutionID != services.job.ExecutionID {
+		t.Fatalf("terminal result lost job IDs: %+v", services.encodedResult)
+	}
+	if services.encodedResult.Stderr != `source file "solution.go" contains forbidden Go compiler directive` {
+		t.Fatalf("terminal result Stderr = %q, want sanitized validation message", services.encodedResult.Stderr)
+	}
+	if class, ok := execution.FailureClassOf(services.quarantineCause); !ok || class != execution.FailureInvalidContract {
+		t.Fatalf("quarantine cause class = (%q, %v), want invalid_contract", class, ok)
+	}
+	// Attempt 3: redelivery after completion -> deduplicated by idempotency guard.
+	services.events = nil
+	if err := consumer.Handle(context.Background(), req); err != nil {
+		t.Fatalf("attempt 3 Handle() error = %v", err)
+	}
+	if !reflect.DeepEqual(services.events, []string{"decode", "commit"}) {
+		t.Fatalf("attempt 3 events = %v, want [decode commit]", services.events)
 	}
 }

@@ -4,30 +4,34 @@ All notable changes to `stack-atlas-engine` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-31
+
+### Added
+
+- **Multi-Runtime Sandboxed Execution (`internal/runner/{isolation,registry,gosandbox,pysandbox,nodesandbox,sqlsandbox}`):**
+  - `registry.Runner` dispatching `go` (`go_test`), `python` (`python_unittest`), `javascript` (`node_test`), and `sql` (`sql_assert`) workloads, wired into `cmd/worker/main.go`.
+  - Shared `internal/runner/isolation` engine enforcing `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNS`, private mounts (`MS_REC | MS_PRIVATE`), private `/proc`, read-only bind mounts, complete capability drop, `PR_SET_NO_NEW_PRIVS`, atomic PID-namespace teardown (terminating `setsid()`-detached grandchildren), and optional cgroups v2 per-job sub-cgroups (`ENGINE_SANDBOX_CGROUP_ROOT`).
+- **Execution Contract V1.1 & Canonical DLQ Fixture (`internal/contracts/executionv1`, `test/fixtures/contracts/execution-dlq-v1.json`):**
+  - Strict runtime/mode pair validation, forbidden learner test filename rejection (`*_test.go`, `test_*.py`, `*_test.py`, `*.test.js`, `*.spec.js`, `*.test.mjs`), UTF-8/empty-segment `entry_package` validation, and canonical `execution-dlq-v1.json` schema validation & round-trip tests.
+  - Output byte budget hardening (`MaxOutputBytesLimit = 262,144` per stream, clean UTF-8 rune-boundary truncation before/during JSON marshaling so `EncodeResult` never overflows `MaxEventBytes = 1,048,576`).
+  - W3C child `traceparent` span ID derivation and dual underscore/hyphen Kafka header extraction (emitting underscore `event_id`, `correlation_id`, `causation_id`, `traceparent`).
+- **Kafka Reliability, Concurrency & Security (`internal/platform/kafka`, `config`, `observability`, `app`):**
+  - Bounded concurrent worker pool (`ENGINE_MAX_CONCURRENT_JOBS`, default `4`) with per-partition ordered offset commit watermark tracking.
+  - Separated result-publish retries (exponential backoff with jitter) without re-executing sandboxes, `&kafkago.Hash{}` partitioning, `MaxAttempts: 3`, and expanded transient broker/rebalance error classification.
+  - Terminal `SYSTEM_ERROR` result emission alongside DLQ publication for decoded jobs hitting `permanent_platform` failures.
+  - Kafka TLS 1.2+ (`ENGINE_KAFKA_TLS_*`) and SASL (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` via `ENGINE_KAFKA_SASL_*`).
+  - Live `/readyz` checks (sandbox namespace probe, Go stdlib cache, Kafka reachability), `engine_dlq_published_total{failure_class}` and `engine_queue_wait_seconds` metrics, per-job structured `slog` logs, `35s` default shutdown timeout separating job drain from cleanup grace, and non-zero exit (`os.Exit(1)`) on fatal worker loop errors.
+- **Enterprise Container, CI & Hygiene:**
+  - Updated `Dockerfile` with `tini`, `python3`, `nodejs`, `sqlite`, `-ldflags` version stamping, non-root `10001:10001`, and `:18081` metrics/healthcheck port.
+  - Updated `.github/workflows/ci.yml` with concurrency cancellation, job timeouts, container smoke test, and GHCR publish job.
+  - Hardened `scripts/verify-repo-hygiene.sh` to block `.env.*` (except `.env.example`) and `*.tgz`.
+
+### Security
+
+- Two-phase Go grading (`go test -c` + `./grader.test -test.v=test2json -test.paniconexit0`) with read-only stdlib cache overlay, read-only Phase 2 workspace bind mount, strict `0x16` test2json framing verification, `Total > 0` enforcement before `PASSED`, and clean exit-status/signal classification replacing fragile substring crash checks.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
 
-- **Execution Domain & Failure Classification (`internal/execution`):**
-  - Core `Job`, `Result`, `TestSummary`, `Outcome`, `Status`, `Limits`, and `Runner` abstractions.
-  - Explicit failure classification (`invalid_contract`, `transient_platform`, `learner`, `permanent_platform`) and retry/quarantine policy mapping.
-- **Execution Event Contract v1 Codecs (`internal/contracts/executionv1`):**
-  - Strict exact-key JSON codecs for `execution.requested.v1`, `execution.result.v1`, and `execution.dlq.v1`.
-  - Envelope, UUID, bounded length, UTF-8, `traceparent`, `correlation_id`, and `causation_id` validation and propagation.
-  - Self-contained contract fixtures in `test/fixtures/contracts/` with no sibling repository dependency.
-- **Hardened Go Sandbox Runner (`internal/runner/gosandbox`):**
-  - Ephemeral per-job workspace materialization with strict relative-path and symlink-escape validation and guaranteed cleanup on every exit path.
-  - Direct-argv `go test -json -vet=off -count=1` execution (no shell interpolation) with stripped environment (`GOPROXY=off`, `GOSUMDB=off`, `CGO_ENABLED=0`).
-  - Fail-closed Linux `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC` namespace isolation (`ENGINE_SANDBOX_ALLOW_HOST_FALLBACK=false` default), process-group `SIGKILL`, `RLIMIT_AS` / `RLIMIT_CPU` / `RLIMIT_FSIZE` / `RLIMIT_NPROC`, `GOMEMLIMIT`, `GOMAXPROCS`, and strict output byte truncation.
-  - Pre-warmed read-only Go stdlib `GOCACHE` support (`ENGINE_SANDBOX_STDLIB_CACHE_DIR`) and `integration/sandbox` test coverage.
-- **Kafka/Redpanda Worker & Lifecycle (`internal/platform/kafka`, `internal/app`, `cmd/worker`):**
-  - Sequential at-least-once consumer/publisher transport (`segmentio/kafka-go`) committing request offsets only after durable result or DLQ publication.
-  - Bounded in-memory `submission_id` deduplication guard (`ENGINE_IDEMPOTENCY_MAX_ENTRIES`, `ENGINE_IDEMPOTENCY_TTL`).
-  - Idle signal-waiting mode when `ENGINE_KAFKA_BROKERS` is unset and bounded graceful drain on `SIGINT`/`SIGTERM` via `ENGINE_SHUTDOWN_TIMEOUT`.
-- **Configuration, Logging, & Observability (`internal/platform/config`, `logging`, `observability`):**
-  - Validated `ENGINE_*` environment configuration loader (`Load` / `LoadFrom`) and structured JSON stdout logging.
-  - Optional HTTP observability server (`ENGINE_METRICS_ADDR`) exposing `GET /healthz`, `GET /readyz`, and Prometheus `GET /metrics` (`engine_executions_total`, `engine_execution_duration_seconds`, `engine_execution_timeouts_total`, `engine_publish_failures_total`, `engine_cleanup_failures_total`, `engine_active_jobs`, `engine_sandbox_startup_seconds`).
-- **Containerization, CI, & Operations Documentation:**
-  - Multi-stage `Dockerfile` producing a non-root (`10001:10001`) runtime image with pinned Go `1.27.5`, pre-warmed stdlib cache, and `/healthz` check.
-  - `Makefile` canonical checks (`make check-ci`), `govulncheck` CI gate, and `scripts/verify-repo-hygiene.sh`.
-  - `.env.example`, `docs/operations/operations-runbook.md`, and `CHANGELOG.md`.
+- Initial `stack-atlas-engine` release: execution domain model, V1 Go contract codecs, Go sandbox runner, sequential Kafka transport/consumer, idempotency guard, observability HTTP server, Dockerfile, CI, and operations runbook.

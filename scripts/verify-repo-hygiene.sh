@@ -9,6 +9,7 @@ readonly ENV_EXAMPLE_FILE=".env.example"
 readonly REQUIRED_ENV_KEYS=(
   "ENGINE_LOG_LEVEL"
   "ENGINE_SHUTDOWN_TIMEOUT"
+  "ENGINE_MAX_CONCURRENT_JOBS"
   "ENGINE_METRICS_ADDR"
   "ENGINE_SANDBOX_ALLOW_HOST_FALLBACK"
 )
@@ -33,11 +34,13 @@ while IFS= read -r -d '' file; do
       echo "HYGIENE ERROR: forbidden build/dependency artifact tracked in git: $file" >&2
       violations=$((violations + 1))
       ;;
-    *.zip|*.tar.gz|*.bak|*.tmp|*.log|*.pem|*.key|*.tsbuildinfo)
+    *.zip|*.tar.gz|*.tgz|*.bak|*.tmp|*.log|*.pem|*.key|*.tsbuildinfo)
       echo "HYGIENE ERROR: forbidden archive/temp/secret file tracked in git: $file" >&2
       violations=$((violations + 1))
       ;;
-    .env|.env.local|.env.production|*/.env|*/.env.local|*/.env.production)
+    .env.example|*/.env.example)
+      ;;
+    .env|.env.*|*/.env|*/.env.*)
       echo "HYGIENE ERROR: forbidden environment file tracked in git: $file" >&2
       violations=$((violations + 1))
       ;;

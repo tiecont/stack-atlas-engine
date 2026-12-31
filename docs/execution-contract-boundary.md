@@ -4,27 +4,37 @@
 
 `internal/execution` is the Engine's internal domain model. It contains the job
 and normalized result fields needed by orchestration, the `Runner` interface,
-and failure classification. These types are not Kafka wire models, and the
-domain package does not import Kafka or a transport library.
+trace context metadata, and failure classification. These types are not Kafka
+wire models, and the domain package does not import Kafka or a transport
+library.
 
-The intended boundary is:
+The implemented boundary is:
 
 ```text
-Kafka record -> request decoder -> execution.Job -> runner
-runner result -> execution.Result -> result encoder -> Kafka record
+Kafka record -> executionv1.Codec.DecodeRequest -> execution.Job -> registry.Runner (go/python/javascript/sql)
+runner result -> execution.Result -> executionv1.Codec.EncodeResult -> Kafka record (Hash keyed by submission_id)
 ```
 
-`internal/platform/kafka` currently owns the raw record adapter and codec
-seams. `RequestDecoder` receives context and the complete record, including
-headers, and returns an `execution.Job`. `ResultEncoder` receives the original
-request record and the normalized `execution.Result`. `QuarantineEncoder`
-receives the original record and failure. This leaves version validation,
-wire fields, and trace-header mapping to a contract-specific codec.
+`internal/platform/kafka` owns the raw record adapter, codec seams, concurrent
+worker pool, and per-partition ordered watermark committer. `internal/contracts/executionv1`
+owns exact-key Execution Contract V1.1 wire validation, child W3C `traceparent`
+span derivation, and canonical fixture compliance:
 
-No V1 payload fields or JSON codecs are defined in this foundation. Add
-contract packages under `internal/contracts/` only when a released contract
-has real interfaces, documentation, and tests; do not add empty future
-packages.
+- **Supported `(runtime, grader_spec.mode)` pairs:** `("go", "go_test")`,
+  `("python", "python_unittest")`, `("javascript", "node_test")`, and
+  `("sql", "sql_assert")`.
+- **Output byte budget:** `MaxEventBytes = 1,048,576`, `MaxOutputBytesLimit = 262,144`
+  per stream (min `1,024`, default `65,536`). `EncodeResult` truncates UTF-8
+  cleanly on rune boundaries before and during JSON serialization so emitted
+  result events never overflow `MaxEventBytes`.
+- **Kafka headers:** Engine emits underscore keys (`event_id`, `correlation_id`,
+  `causation_id`, `traceparent`, plus `failure_class` on DLQ) and accepts both
+  underscore (`event_id`, `correlation_id`) and hyphen (`event-id`,
+  `correlation-id`) headers on extraction.
+- **Grader integrity:** Learner `source_files` containing test filenames
+  (`*_test.go`, `test_*.py`, `*_test.py`, `*.test.js`, `*.spec.js`,
+  `*.test.mjs`, `*.spec.mjs`), invalid UTF-8 paths, or empty `entry_package`
+  segments (`a//b`) are rejected as `invalid_contract`.
 
 ## Source of truth and delivery
 
@@ -33,64 +43,43 @@ Engine owns execution processing and normalized outcomes; it does not own
 learner identity, course or organization state, progress, billing, or other
 business records. API remains the source of truth for those records.
 
-Delivery is at-least-once. The request processor publishes a result before it
-commits the request offset. If publication succeeds and commit fails, the
-request can run again and produce a duplicate result event. Consumers applying
-results in the API must therefore be idempotent using an agreed stable
-contract identity. The system does not claim end-to-end exactly-once delivery.
+Delivery is at-least-once. Result writers use `&kafkago.Hash{}` keyed by
+`submission_id` with `RequiredAcks: RequireAll` and `MaxAttempts: 3`. Request
+offsets advance strictly in contiguous per-partition watermark order and only
+after durable result or quarantine publication succeeds. Consumers applying
+results in the API must remain idempotent by `submission_id`/`execution_id`.
 
 ## Failure and offset policy
 
-The failure classes and current processing dispositions are:
-
 | Failure class | Processing disposition | Request offset |
 | --- | --- | --- |
-| `invalid_contract` | Publish the original request and failure to quarantine | Commit after quarantine publish succeeds |
-| `transient_platform` | Retry the current record | Leave uncommitted while retrying |
-| `learner` | Publish a normalized failed result | Commit after result publish succeeds |
-| `permanent_platform` | Quarantine; do not retry it as an infrastructure failure | Commit after quarantine publish succeeds |
+| `invalid_contract` | Publish original request and failure to `execution.dlq.v1` | Commit watermark after DLQ publish succeeds |
+| `transient_platform` | Retry result publish with exponential backoff + jitter (without re-running sandbox), or retry record on fetch/run transient faults | Leave uncommitted while retrying |
+| `learner` | Publish normalized failed result (`FAILED`, `COMPILE_ERROR`, `RUNTIME_ERROR`, `TIMEOUT`) to `execution.result.v1` | Commit watermark after result publish succeeds |
+| `permanent_platform` | Publish to `execution.dlq.v1`; if decoded valid job (`submission_id` + `execution_id` known), ALSO publish terminal `SYSTEM_ERROR` result to `execution.result.v1` so submissions never stay stuck in `QUEUED` | Commit watermark after durable publication succeeds |
 
-Transient result publication and commit failures are retried without committing
-the request. A permanent result publication failure is quarantined, then
-committed only after quarantine publication succeeds. A permanent commit
-failure stops processing with the request uncommitted because no successful
-offset acknowledgement occurred. A result that was published before a commit
-failure can be delivered again, which is why downstream idempotency is
-required.
+Transient broker errors including `RebalanceInProgress`, `IllegalGeneration`,
+`UnknownMemberId`, `BrokerNotAvailable`, `NotLeaderForPartition`,
+`GroupCoordinatorNotAvailable`, `NotCoordinatorForGroup`, `net.Error`,
+`ECONNREFUSED`, `ECONNRESET`, `EPIPE`, `io.EOF`, and `io.ErrUnexpectedEOF` are
+classified as `transient_platform`.
 
 ## Contract fixtures
 
-When Execution Contract V1 is agreed, put JSON fixtures under
-`test/fixtures/contracts/`. Fixtures are versioned and immutable after release.
-API and Engine each keep an independently copied fixture so either repository
-can build and test without a sibling checkout or symlink. Codec tests should
-cover accepted and unsupported versions, malformed input, identity
-preservation, and trace headers. No fixture contents are proposed before the
-contract is agreed.
+Byte-for-byte canonical fixtures checked into `test/fixtures/contracts/`:
 
-## Worker and runner readiness
+- `execution-requested-v1.json`
+- `execution-result-v1.json`
+- `execution-dlq-v1.json`
 
-`cmd/worker` composes `app.NewWorker(...)` and calls `worker.Run(ctx)`. The
-worker currently handles process lifecycle and cancellation only. Kafka
-settings remain optional until real Kafka consumption is wired. Future worker
-composition may inject a consumer, decoder, runner registry, encoder, and
-publisher; production codecs are not guessed here. `execution.Runner` remains
-the minimal `Run(ctx, Job) (Result, error)` contract.
+API and Engine keep independent identical copies so each repository builds and
+tests without sibling checkouts.
 
-No learner code is compiled or executed in this phase. Before a runner can
-merge, it must meet these security requirements:
+## Security guarantees
 
-- Run workloads as a non-root user with network access off by default.
-- Use an ephemeral workspace and prevent path traversal.
-- Enforce CPU, memory, PID, wall-clock, and output limits.
-- Never execute learner code on the worker host without isolation, and do not
-  run privileged sandboxes by default.
-- Never interpolate learner content into shell commands or reuse writable
-  workspaces across learners.
-- Avoid host filesystem mounts and the host Docker socket.
-- Do not inject platform secrets or expose cloud metadata.
-- Pin runtime images in production and clean resources on every exit path.
-- Never log full learner source by default.
+Every runner (`gosandbox`, `pysandbox`, `nodesandbox`, `sqlsandbox`) enforces:
 
-Sandboxing, runtime selection, Go/SQL/Kubernetes runners, production Kafka
-composition, and end-to-end integration remain later work.
+- Non-root UID/GID `65534` inside `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWPID | CLONE_NEWNS` (fail-closed by default).
+- Private mounts (`MS_REC | MS_PRIVATE`), private `/proc` when permitted, read-only workspace and cache bind mounts, zero capabilities, and `PR_SET_NO_NEW_PRIVS`.
+- Atomic PID-namespace teardown terminating even `setsid()`-detached grandchildren on timeout or cancellation, plus optional cgroups v2 per-job sub-cgroups (`ENGINE_SANDBOX_CGROUP_ROOT`).
+- Symlink-safe ephemeral workspaces cleaned up on every exit path, stripped environment (zero host secrets), direct argv execution (zero shell interpolation), two-phase Go test compilation + framed `-test.v=test2json -test.paniconexit0` anti-spoofing, `sqlite3 -safe` blocking `.shell`/file I/O, and `Total > 0` enforcement before `PASSED`.

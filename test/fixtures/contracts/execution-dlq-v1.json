@@ -1,0 +1,35 @@
+{
+  "event_id": "3c7c8d30-7c38-4a37-9a4e-1b9b08f5a901",
+  "event_type": "execution.dlq.v1",
+  "schema_version": 1,
+  "occurred_at": "2026-12-13T10:00:05.000Z",
+  "producer": "stack-atlas-engine",
+  "failure_class": "invalid_contract",
+  "failure_reason": "data.runtime: unsupported execution runtime",
+  "source": {
+    "topic": "execution.requested.v1",
+    "partition": 0,
+    "offset": 42
+  },
+  "extracted": {
+    "event_id": "11111111-1111-4111-8111-111111111111",
+    "correlation_id": "corr-dlq-fixture-v1",
+    "causation_id": "44444444-4444-4444-8444-444444444444",
+    "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    "submission_id": "22222222-2222-4222-8222-222222222222",
+    "execution_id": "33333333-3333-4333-8333-333333333333"
+  },
+  "original_key_base64": "MjIyMjIyMjItMjIyMi00MjIyLTgyMjItMjIyMjIyMjIyMjIy",
+  "original_value_base64": "eyJldmVudF90eXBlIjoiZXhlY3V0aW9uLnJlcXVlc3RlZC52MSJ9",
+  "original_value_bytes": 39,
+  "original_headers": [
+    {
+      "key": "event_id",
+      "value_base64": "MTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTEx"
+    },
+    {
+      "key": "correlation_id",
+      "value_base64": "Y29yci1kbHEtZml4dHVyZS12MQ=="
+    }
+  ]
+}

@@ -2,11 +2,13 @@ package observability
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -14,7 +16,11 @@ import (
 const (
 	defaultReadHeaderTimeout = 5 * time.Second
 	defaultShutdownTimeout   = 5 * time.Second
+	defaultReadyCheckTimeout = 2 * time.Second
 )
+
+// ReadinessCheck evaluates a live dependency check for GET /readyz.
+type ReadinessCheck func(ctx context.Context) error
 
 // Server serves /healthz, /readyz, and /metrics over HTTP.
 type Server struct {
@@ -23,6 +29,9 @@ type Server struct {
 	logger  *slog.Logger
 	ready   atomic.Bool
 	httpSrv *http.Server
+
+	checksMu sync.RWMutex
+	checks   map[string]ReadinessCheck
 }
 
 // NewServer creates an observability HTTP server bound to addr.
@@ -40,6 +49,7 @@ func NewServer(addr string, metrics *Metrics, logger *slog.Logger) (*Server, err
 		addr:    addr,
 		metrics: metrics,
 		logger:  logger,
+		checks:  make(map[string]ReadinessCheck),
 	}
 	s.httpSrv = &http.Server{
 		Addr:              addr,
@@ -55,6 +65,20 @@ func (s *Server) SetReady(ready bool) {
 		return
 	}
 	s.ready.Store(ready)
+}
+
+// SetReadinessCheck registers or replaces a named readiness check gated by /readyz.
+func (s *Server) SetReadinessCheck(name string, check ReadinessCheck) {
+	if s == nil || name == "" {
+		return
+	}
+	s.checksMu.Lock()
+	defer s.checksMu.Unlock()
+	if check == nil {
+		delete(s.checks, name)
+		return
+	}
+	s.checks[name] = check
 }
 
 // Handler returns the HTTP mux for /healthz, /readyz, and /metrics.
@@ -125,8 +149,59 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"not_ready"}` + "\n"))
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ready"}` + "\n"))
+
+	s.checksMu.RLock()
+	snapshot := make(map[string]ReadinessCheck, len(s.checks))
+	for k, fn := range s.checks {
+		snapshot[k] = fn
+	}
+	s.checksMu.RUnlock()
+
+	if len(snapshot) == 0 {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ready"}` + "\n"))
+		return
+	}
+
+	checkCtx, cancel := context.WithTimeout(r.Context(), defaultReadyCheckTimeout)
+	defer cancel()
+
+	results := make(map[string]string, len(snapshot))
+	var resMu sync.Mutex
+	var wg sync.WaitGroup
+	allOK := true
+	for name, fn := range snapshot {
+		wg.Add(1)
+		go func(checkName string, checkFn ReadinessCheck) {
+			defer wg.Done()
+			err := checkFn(checkCtx)
+			resMu.Lock()
+			if err != nil {
+				results[checkName] = err.Error()
+				allOK = false
+			} else {
+				results[checkName] = "ok"
+			}
+			resMu.Unlock()
+		}(name, fn)
+	}
+	wg.Wait()
+
+	payload := struct {
+		Status string            `json:"status"`
+		Checks map[string]string `json:"checks"`
+	}{
+		Status: "ready",
+		Checks: results,
+	}
+	statusCode := http.StatusOK
+	if !allOK {
+		payload.Status = "not_ready"
+		statusCode = http.StatusServiceUnavailable
+	}
+	encoded, _ := json.Marshal(payload)
+	w.WriteHeader(statusCode)
+	_, _ = w.Write(append(encoded, '\n'))
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
