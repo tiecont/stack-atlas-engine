@@ -32,6 +32,7 @@ jobs:
 
       - name: Ensure multi-runtime test toolchains (python3, node, sqlite3)
         run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           if ! command -v sqlite3 >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y sqlite3
           fi
@@ -62,6 +63,7 @@ jobs:
           docker run --rm -d --name engine-smoke \
             ${SECCOMP_OPT} \
             --security-opt apparmor=unconfined \
+            --security-opt systempaths=unconfined \
             -p 18081:18081 \
             stack-atlas-engine:ci-check
           trap 'docker rm -f engine-smoke >/dev/null 2>&1 || true' EXIT
@@ -72,7 +74,11 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:18081/healthz | grep -q '"ok"'
-          curl -fsS http://127.0.0.1:18081/readyz | grep -q '"ready"'
+          if ! curl -fsS http://127.0.0.1:18081/readyz | grep -q '"ready"'; then
+            curl -i -sS http://127.0.0.1:18081/readyz || true
+            docker logs engine-smoke || true
+            exit 1
+          fi
           curl -fsS http://127.0.0.1:18081/metrics | grep -q 'engine_active_jobs'
 
   publish-image:
