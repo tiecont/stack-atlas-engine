@@ -336,7 +336,7 @@ func (r *Runner) Run(ctx context.Context, job execution.Job) (execution.Result, 
 		if rem <= 0 {
 			return isolation.ExecuteResult{ExitCode: -1, TimedOut: true, Signaled: true, SignalName: "SIGKILL"}, nil
 		}
-		args := []string{"-safe", "-bail", "-batch", "-noinit", "-nofollow"}
+		args := []string{"-safe", "-bail", "-batch", "-init", "/dev/null", "-nofollow"}
 		if jsonMode {
 			args = append(args, "-json")
 		} else {

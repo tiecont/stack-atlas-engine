@@ -235,27 +235,33 @@ func TestSandboxTimeoutKillsProcessGroupAndSetsidGrandchildren(t *testing.T) {
 
 	token := fmt.Sprintf("stack-atlas-setsid-grandchild-%d", time.Now().UnixNano())
 
-	// Inside the test, spawn a setsid()-detached grandchild carrying a unique
-	// argv token. With CLONE_NEWPID, killing PID 1 MUST terminate the entire PID
-	// namespace including setsid()-detached grandchildren.
-	testSrc := strings.ReplaceAll(`package exercise
+	// Inside the test, spawn a child carrying a unique argv token.
+	// When CLONE_NEWPID is active, detach via setsid() to prove killing PID 1
+	// terminates the entire PID namespace including setsid()-detached grandchildren.
+	// On AppArmor-restricted CI hosts without user/PID namespaces, keep the child
+	// in the sandbox process group so process-group SIGKILL still enforces bounded timeout.
+	setsidLine := "\tcmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}\n"
+	if !hostNamespacesOK {
+		setsidLine = ""
+	}
+	testSrc := strings.ReplaceAll(strings.ReplaceAll(`package exercise
 import (
 	"os/exec"
 	"syscall"
 	"testing"
 	"time"
 )
+var _ = syscall.SIGKILL
 func TestHangWithSetsidGrandchild(t *testing.T) {
 	cmd := exec.Command("/bin/sh", "-c", "exec sleep 30", __TOKEN__)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start setsid grandchild: %v", err)
+__SETSID__	if err := cmd.Start(); err != nil {
+		t.Fatalf("start grandchild: %v", err)
 	}
 	for {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
-`, "__TOKEN__", strconv.Quote(token))
+`, "__TOKEN__", strconv.Quote(token)), "__SETSID__", setsidLine)
 
 	limits := defaultLimits()
 	limits.TimeoutMS = 1200
