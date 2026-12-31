@@ -15,6 +15,7 @@ import (
 var (
 	executionDurationBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
 	sandboxStartupBuckets    = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5}
+	queueWaitBuckets         = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}
 )
 
 type histogram struct {
@@ -88,7 +89,8 @@ func (h *histogram) appendPrometheus(b *strings.Builder, name, help string) {
 	b.WriteByte('\n')
 }
 
-// Metrics records worker execution, timeout, publish, cleanup, and active job gauges.
+// Metrics records worker execution, timeout, publish, DLQ, cleanup, queue wait,
+// and active job metrics.
 type Metrics struct {
 	activeJobs      atomic.Int64
 	timeoutsTotal   atomic.Uint64
@@ -98,16 +100,22 @@ type Metrics struct {
 	outcomesMu sync.Mutex
 	outcomes   map[string]uint64
 
+	dlqMu        sync.Mutex
+	dlqPublished map[string]uint64
+
 	execDuration   *histogram
 	sandboxStartup *histogram
+	queueWait      *histogram
 }
 
 // NewMetrics constructs an initialized Metrics collector.
 func NewMetrics() *Metrics {
 	return &Metrics{
 		outcomes:       make(map[string]uint64),
+		dlqPublished:   make(map[string]uint64),
 		execDuration:   newHistogram(executionDurationBuckets),
 		sandboxStartup: newHistogram(sandboxStartupBuckets),
+		queueWait:      newHistogram(queueWaitBuckets),
 	}
 }
 
@@ -154,6 +162,28 @@ func (m *Metrics) ObserveSandboxStartup(duration time.Duration) {
 	m.sandboxStartup.observe(duration.Seconds())
 }
 
+// ObserveQueueWait records the queue-to-start wait duration for an execution request.
+func (m *Metrics) ObserveQueueWait(duration time.Duration) {
+	if m == nil {
+		return
+	}
+	m.queueWait.observe(duration.Seconds())
+}
+
+// IncDLQPublished increments the DLQ publication counter partitioned by failure_class.
+func (m *Metrics) IncDLQPublished(failureClass string) {
+	if m == nil {
+		return
+	}
+	normalized := strings.TrimSpace(failureClass)
+	if normalized == "" {
+		normalized = "unknown"
+	}
+	m.dlqMu.Lock()
+	m.dlqPublished[normalized]++
+	m.dlqMu.Unlock()
+}
+
 // IncPublishFailures increments the Kafka publish failure counter.
 func (m *Metrics) IncPublishFailures() {
 	if m == nil {
@@ -186,6 +216,16 @@ func (m *Metrics) FormatPrometheus() string {
 	m.outcomesMu.Unlock()
 	sort.Strings(keys)
 
+	m.dlqMu.Lock()
+	dlqKeys := make([]string, 0, len(m.dlqPublished))
+	dlqSnapshot := make(map[string]uint64, len(m.dlqPublished))
+	for k, v := range m.dlqPublished {
+		dlqKeys = append(dlqKeys, k)
+		dlqSnapshot[k] = v
+	}
+	m.dlqMu.Unlock()
+	sort.Strings(dlqKeys)
+
 	var b strings.Builder
 	b.WriteString("# HELP engine_executions_total Total executions completed partitioned by outcome.\n")
 	b.WriteString("# TYPE engine_executions_total counter\n")
@@ -207,6 +247,16 @@ func (m *Metrics) FormatPrometheus() string {
 	appendCounter(&b, "engine_publish_failures_total", "Total result or quarantine publish failures.", m.publishFailures.Load())
 	appendCounter(&b, "engine_cleanup_failures_total", "Total sandbox workspace cleanup failures.", m.cleanupFailures.Load())
 
+	b.WriteString("# HELP engine_dlq_published_total Total quarantine/DLQ records published partitioned by failure_class.\n")
+	b.WriteString("# TYPE engine_dlq_published_total counter\n")
+	for _, class := range dlqKeys {
+		b.WriteString("engine_dlq_published_total{failure_class=")
+		b.WriteString(strconv.Quote(class))
+		b.WriteString("} ")
+		b.WriteString(strconv.FormatUint(dlqSnapshot[class], 10))
+		b.WriteByte('\n')
+	}
+
 	b.WriteString("# HELP engine_active_jobs Current number of in-flight execution jobs.\n")
 	b.WriteString("# TYPE engine_active_jobs gauge\n")
 	b.WriteString("engine_active_jobs ")
@@ -217,6 +267,11 @@ func (m *Metrics) FormatPrometheus() string {
 		&b,
 		"engine_sandbox_startup_seconds",
 		"Sandbox workspace setup and launch duration in seconds.",
+	)
+	m.queueWait.appendPrometheus(
+		&b,
+		"engine_queue_wait_seconds",
+		"Queue-to-start wait duration for execution requests in seconds.",
 	)
 	return b.String()
 }

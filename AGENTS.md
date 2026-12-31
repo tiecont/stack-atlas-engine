@@ -45,14 +45,18 @@ and test from its own checkout.
 
 ### ENG-002 — Current implementation boundary
 
-The current `worker.Run` starts, waits for context cancellation, and stops. The
-Kafka consumer/transport exists behind raw records and injected codecs, but is
-not wired into the worker. There is no event codec, runner composition, or
-sandbox in this foundation.
+`cmd/worker` composes `registry.Runner` (wiring hardened sandboxes for `go`,
+`python`, `javascript`, and `sql`) with `app.NewConfiguredWorker`. When
+`ENGINE_KAFKA_BROKERS` is unset, `worker.Run` operates in idle signal-waiting
+mode while serving `/healthz`, `/readyz`, and `/metrics` if configured. When
+`ENGINE_KAFKA_BROKERS` is set, the worker runs the Execution Contract V1.1
+codec (`internal/contracts/executionv1`), bounded concurrent Kafka worker pool
+with per-partition ordered offset watermark commits, TLS/SASL broker support,
+in-memory `submission_id` idempotency, and live `/readyz` dependency checks.
 
-Do not describe or implement this foundation as consuming jobs or executing
-learner code end to end. Before adding wiring, confirm the API-owned contract
-and fixtures described below.
+Do not bypass contract validation, fail-closed Linux namespace isolation, or
+publish-before-commit ordering. Keep Engine independently buildable and
+testable without sibling API or Web checkouts.
 
 ### ENG-003 — Complex repeated execution behavior
 

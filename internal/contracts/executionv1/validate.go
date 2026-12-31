@@ -234,15 +234,18 @@ func validateTraceparent(value string) error {
 }
 
 func validateRelativePath(path string) error {
-	if len(path) < 1 || len(path) > MaxPathLength {
-		return fmt.Errorf("file path must be 1..%d characters", MaxPathLength)
+	if !utf8.ValidString(path) {
+		return fmt.Errorf("file path must be valid UTF-8")
+	}
+	runeCount := utf8.RuneCountInString(path)
+	if len(path) < 1 || len(path) > MaxPathLength || runeCount < 1 || runeCount > MaxPathLength {
+		return fmt.Errorf("file path must be 1..%d UTF-8 bytes/characters", MaxPathLength)
 	}
 	if strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") {
 		return fmt.Errorf("file path %q must be a relative path without leading or trailing slash", path)
 	}
-	for i := 0; i < len(path); i++ {
-		b := path[i]
-		if b == '\\' || b == ':' || b == 0 || b < 0x20 || b == 0x7f {
+	for _, r := range path {
+		if r == '\\' || r == ':' || r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
 			return fmt.Errorf("file path %q contains forbidden character", path)
 		}
 	}
@@ -255,32 +258,51 @@ func validateRelativePath(path string) error {
 }
 
 func validateEntryPackage(pkg string) error {
-	if len(pkg) < 1 || len(pkg) > MaxPathLength {
-		return fmt.Errorf("entry_package must be 1..%d characters", MaxPathLength)
+	if !utf8.ValidString(pkg) {
+		return fmt.Errorf("entry_package must be valid UTF-8")
 	}
-	if strings.HasPrefix(pkg, "/") || strings.HasPrefix(pkg, "-") {
-		return fmt.Errorf("entry_package %q must not start with '/' or '-'", pkg)
+	runeCount := utf8.RuneCountInString(pkg)
+	if len(pkg) < 1 || len(pkg) > MaxPathLength || runeCount < 1 || runeCount > MaxPathLength {
+		return fmt.Errorf("entry_package must be 1..%d UTF-8 bytes/characters", MaxPathLength)
+	}
+	if strings.HasPrefix(pkg, "/") || strings.HasPrefix(pkg, "-") || strings.HasSuffix(pkg, "/") {
+		return fmt.Errorf("entry_package %q must not start with '/' or '-' or end with '/'", pkg)
 	}
 	for _, r := range pkg {
 		if unicode.IsSpace(r) || r == '\\' || r == ':' || r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
 			return fmt.Errorf("entry_package %q contains forbidden character", pkg)
 		}
 	}
-	for _, seg := range strings.Split(pkg, "/") {
+	segments := strings.Split(pkg, "/")
+	for i, seg := range segments {
+		if seg == "" {
+			return fmt.Errorf("entry_package %q must not contain empty path segments", pkg)
+		}
 		if seg == ".." {
 			return fmt.Errorf("entry_package %q must not contain '..' traversal segments", pkg)
+		}
+		if seg == "." && i > 0 {
+			return fmt.Errorf("entry_package %q must not contain interior '.' segments", pkg)
 		}
 	}
 	return nil
 }
 
 func parseFileEntries(field string, raw json.RawMessage) ([]execution.SourceFile, error) {
+	return parseFileEntriesAllowEmpty(field, raw, false)
+}
+
+func parseFileEntriesAllowEmpty(field string, raw json.RawMessage, allowEmpty bool) ([]execution.SourceFile, error) {
 	items, err := decodeStrictArray(raw)
 	if err != nil {
 		return nil, fmt.Errorf("field %q: %w", field, err)
 	}
-	if len(items) < 1 || len(items) > MaxFilesPerSet {
-		return nil, fmt.Errorf("field %q must contain 1..%d entries", field, MaxFilesPerSet)
+	minEntries := 1
+	if allowEmpty {
+		minEntries = 0
+	}
+	if len(items) < minEntries || len(items) > MaxFilesPerSet {
+		return nil, fmt.Errorf("field %q must contain %d..%d entries", field, minEntries, MaxFilesPerSet)
 	}
 
 	files := make([]execution.SourceFile, 0, len(items))

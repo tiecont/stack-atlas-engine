@@ -2,6 +2,7 @@ package execution
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -63,6 +64,151 @@ func TestJobValidate(t *testing.T) {
 				SubmissionID: "sub-1",
 				Runtime:      "go",
 				Limits:       Limits{TimeoutMS: 5000},
+			},
+			wantErr: true,
+		},
+		{
+			name: "forbidden learner go test file",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "go",
+				SourceFiles:  []SourceFile{{Path: "evil_test.go", Content: "package ex"}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "forbidden learner python test file",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "python",
+				SourceFiles:  []SourceFile{{Path: "pkg/test_hack.py", Content: "pass"}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "forbidden learner js spec file",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "javascript",
+				SourceFiles:  []SourceFile{{Path: "hack.spec.js", Content: ""}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "forbidden learner cjs test file",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "javascript",
+				SourceFiles:  []SourceFile{{Path: "hack.test.cjs", Content: ""}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "forbidden learner sql seed file",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "sql",
+				SourceFiles:  []SourceFile{{Path: "seed.sql", Content: "INSERT INTO t VALUES (1);"}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "forbidden learner sql assertions.json",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "sql",
+				SourceFiles:  []SourceFile{{Path: "assertions.json", Content: "{}"}},
+			},
+			wantErr: true,
+		},
+		{
+			name: "mismatched runtime and grader mode",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "python",
+				GraderSpec:   GraderSpec{Mode: "go_test"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid python runtime and mode",
+			job: Job{
+				ExecutionID:  "exec-1",
+				SubmissionID: "sub-1",
+				Runtime:      "python",
+				SourceFiles:  []SourceFile{{Path: "solution.py", Content: "def f(): return 1"}},
+				GraderSpec:   GraderSpec{Mode: "python_unittest", EntryPackage: ".", TestFiles: []SourceFile{{Path: "test_solution.py", Content: ""}}},
+			},
+		},
+		{
+			name: "valid scratchpad mode with stdin and empty test_files",
+			job: Job{
+				ExecutionID:   "exec-sp-1",
+				SubmissionID:  "sub-sp-1",
+				Runtime:       RuntimeGo,
+				ExecutionMode: ExecutionModeScratchpad,
+				Stdin:         "hello\nworld\n",
+				SourceFiles:   []SourceFile{{Path: "main.go", Content: "package main\nfunc main(){}\n"}},
+				GraderSpec:    GraderSpec{Mode: GraderModeGoTest, EntryPackage: ".", TestFiles: nil},
+			},
+		},
+		{
+			name: "unsupported execution_mode rejected",
+			job: Job{
+				ExecutionID:   "exec-sp-bad",
+				SubmissionID:  "sub-sp-bad",
+				Runtime:       RuntimeGo,
+				ExecutionMode: "interactive",
+			},
+			wantErr: true,
+		},
+		{
+			name: "stdin rejected in graded mode",
+			job: Job{
+				ExecutionID:   "exec-stdin-graded",
+				SubmissionID:  "sub-stdin-graded",
+				Runtime:       RuntimePython,
+				ExecutionMode: ExecutionModeGraded,
+				Stdin:         "abc",
+			},
+			wantErr: true,
+		},
+		{
+			name: "stdin rejected when execution_mode omitted",
+			job: Job{
+				ExecutionID:  "exec-stdin-default",
+				SubmissionID: "sub-stdin-default",
+				Runtime:      RuntimePython,
+				Stdin:        "abc",
+			},
+			wantErr: true,
+		},
+		{
+			name: "stdin exceeding 16384 bytes rejected",
+			job: Job{
+				ExecutionID:   "exec-stdin-big",
+				SubmissionID:  "sub-stdin-big",
+				Runtime:       RuntimePython,
+				ExecutionMode: ExecutionModeScratchpad,
+				Stdin:         strings.Repeat("a", MaxStdinBytes+1),
+			},
+			wantErr: true,
+		},
+		{
+			name: "stdin invalid UTF-8 rejected",
+			job: Job{
+				ExecutionID:   "exec-stdin-utf8",
+				SubmissionID:  "sub-stdin-utf8",
+				Runtime:       RuntimePython,
+				ExecutionMode: ExecutionModeScratchpad,
+				Stdin:         string([]byte{0xff, 0xfe}),
 			},
 			wantErr: true,
 		},

@@ -15,6 +15,8 @@ const (
 	FailureTransientPlatform FailureClass = "transient_platform"
 	// FailurePermanentPlatform covers non-transient engine or infrastructure faults.
 	FailurePermanentPlatform FailureClass = "permanent_platform"
+	// FailureTransientExhausted covers transient platform failures that exhausted bounded retries.
+	FailureTransientExhausted FailureClass = "transient_exhausted"
 	// FailureInvalidContract covers requests that fail schema or job validation.
 	FailureInvalidContract FailureClass = "invalid_contract"
 )
@@ -43,7 +45,7 @@ func NewFailureError(class FailureClass, cause error) (*FailureError, error) {
 		return nil, fmt.Errorf("failure cause is required")
 	}
 	switch class {
-	case FailureLearner, FailureTransientPlatform, FailurePermanentPlatform, FailureInvalidContract:
+	case FailureLearner, FailureTransientPlatform, FailurePermanentPlatform, FailureTransientExhausted, FailureInvalidContract:
 		return &FailureError{class: class, cause: cause}, nil
 	default:
 		return nil, fmt.Errorf("unknown failure class %q", class)
@@ -92,7 +94,7 @@ func PolicyFor(err error) FailurePolicy {
 		return PolicyRetry
 	case FailureInvalidContract:
 		return PolicyQuarantine
-	case FailureLearner, FailurePermanentPlatform:
+	case FailureLearner, FailurePermanentPlatform, FailureTransientExhausted:
 		return PolicyNoRetry
 	default:
 		return PolicyNoRetry

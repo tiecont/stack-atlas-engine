@@ -15,6 +15,7 @@ func TestPolicyFor(t *testing.T) {
 		{name: "learner failure is terminal", class: FailureLearner, policy: PolicyNoRetry},
 		{name: "transient platform failure retries", class: FailureTransientPlatform, policy: PolicyRetry},
 		{name: "permanent platform failure does not retry", class: FailurePermanentPlatform, policy: PolicyNoRetry},
+		{name: "transient exhausted failure does not retry", class: FailureTransientExhausted, policy: PolicyNoRetry},
 		{name: "invalid contract is quarantined", class: FailureInvalidContract, policy: PolicyQuarantine},
 	}
 

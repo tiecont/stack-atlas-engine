@@ -14,31 +14,58 @@ import (
 const (
 	LogLevelEnv                 = "ENGINE_LOG_LEVEL"
 	ShutdownTimeoutEnv          = "ENGINE_SHUTDOWN_TIMEOUT"
+	MaxConcurrentJobsEnv        = "ENGINE_MAX_CONCURRENT_JOBS"
 	IdempotencyMaxEntriesEnv    = "ENGINE_IDEMPOTENCY_MAX_ENTRIES"
 	IdempotencyTTLEnv           = "ENGINE_IDEMPOTENCY_TTL"
 	MetricsAddrEnv              = "ENGINE_METRICS_ADDR"
 	SandboxAllowHostFallbackEnv = "ENGINE_SANDBOX_ALLOW_HOST_FALLBACK"
 	SandboxStdlibCacheDirEnv    = "ENGINE_SANDBOX_STDLIB_CACHE_DIR"
+	SandboxCgroupRootEnv        = "ENGINE_SANDBOX_CGROUP_ROOT"
 )
 
 const (
-	KafkaBrokersEnv         = "ENGINE_KAFKA_BROKERS"
-	KafkaGroupIDEnv         = "ENGINE_KAFKA_GROUP_ID"
-	KafkaRequestTopicEnv    = "ENGINE_KAFKA_REQUEST_TOPIC"
-	KafkaResultTopicEnv     = "ENGINE_KAFKA_RESULT_TOPIC"
-	KafkaQuarantineTopicEnv = "ENGINE_KAFKA_QUARANTINE_TOPIC"
-	KafkaRetryBackoffEnv    = "ENGINE_KAFKA_RETRY_BACKOFF"
+	KafkaBrokersEnv               = "ENGINE_KAFKA_BROKERS"
+	KafkaGroupIDEnv               = "ENGINE_KAFKA_GROUP_ID"
+	KafkaRequestTopicEnv          = "ENGINE_KAFKA_REQUEST_TOPIC"
+	KafkaResultTopicEnv           = "ENGINE_KAFKA_RESULT_TOPIC"
+	KafkaQuarantineTopicEnv       = "ENGINE_KAFKA_QUARANTINE_TOPIC"
+	KafkaRetryBackoffEnv          = "ENGINE_KAFKA_RETRY_BACKOFF"
+	KafkaTLSEnabledEnv            = "ENGINE_KAFKA_TLS_ENABLED"
+	KafkaTLSCAFileEnv             = "ENGINE_KAFKA_TLS_CA_FILE"
+	KafkaTLSInsecureSkipVerifyEnv = "ENGINE_KAFKA_TLS_INSECURE_SKIP_VERIFY"
+	KafkaSASLMechanismEnv         = "ENGINE_KAFKA_SASL_MECHANISM"
+	KafkaSASLUsernameEnv          = "ENGINE_KAFKA_SASL_USERNAME"
+	KafkaSASLPasswordEnv          = "ENGINE_KAFKA_SASL_PASSWORD"
+)
+
+const (
+	DefaultShutdownTimeout   = 35 * time.Second // >= max 30s job timeout + 5s cleanup grace
+	DefaultMaxConcurrentJobs = 4
 )
 
 type Config struct {
 	LogLevel                 slog.Level
 	ShutdownTimeout          time.Duration
+	MaxConcurrentJobs        int
 	IdempotencyMaxEntries    int
 	IdempotencyTTL           time.Duration
 	MetricsAddr              string
 	SandboxAllowHostFallback bool
 	SandboxStdlibCacheDir    string
+	SandboxCgroupRoot        string
 	Kafka                    KafkaConfig
+}
+
+type KafkaTLSConfig struct {
+	Enabled            bool
+	CAFile             string
+	InsecureSkipVerify bool
+}
+
+type KafkaSASLConfig struct {
+	Mechanism string
+	Username  string
+	Password  string
 }
 
 type KafkaConfig struct {
@@ -48,6 +75,8 @@ type KafkaConfig struct {
 	ResultTopic     string
 	QuarantineTopic string
 	RetryBackoff    time.Duration
+	TLS             KafkaTLSConfig
+	SASL            KafkaSASLConfig
 }
 
 func (c KafkaConfig) Enabled() bool {
@@ -72,6 +101,31 @@ func (c KafkaConfig) Validate() error {
 	if c.RetryBackoff <= 0 {
 		return fmt.Errorf("Kafka retry backoff must be positive")
 	}
+	if !c.TLS.Enabled && (strings.TrimSpace(c.TLS.CAFile) != "" || c.TLS.InsecureSkipVerify) {
+		return fmt.Errorf("Kafka TLS options require %s=true", KafkaTLSEnabledEnv)
+	}
+	if err := c.SASL.Validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s KafkaSASLConfig) Validate() error {
+	mech := strings.ToUpper(strings.TrimSpace(s.Mechanism))
+	if mech == "" {
+		if strings.TrimSpace(s.Username) != "" || s.Password != "" {
+			return fmt.Errorf("%s is required when SASL credentials are configured", KafkaSASLMechanismEnv)
+		}
+		return nil
+	}
+	switch mech {
+	case "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512":
+	default:
+		return fmt.Errorf("invalid %s %q: want PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512", KafkaSASLMechanismEnv, s.Mechanism)
+	}
+	if strings.TrimSpace(s.Username) == "" || s.Password == "" {
+		return fmt.Errorf("%s and %s are required for SASL mechanism %s", KafkaSASLUsernameEnv, KafkaSASLPasswordEnv, mech)
+	}
 	return nil
 }
 
@@ -95,7 +149,11 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	shutdownTimeout, err := parsePositiveDuration(lookup, ShutdownTimeoutEnv, 10*time.Second)
+	shutdownTimeout, err := parsePositiveDuration(lookup, ShutdownTimeoutEnv, DefaultShutdownTimeout)
+	if err != nil {
+		return Config{}, err
+	}
+	maxConcurrentJobs, err := parsePositiveInt(lookup, MaxConcurrentJobsEnv, DefaultMaxConcurrentJobs)
 	if err != nil {
 		return Config{}, err
 	}
@@ -116,6 +174,7 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 	stdlibCacheDir := envValue(lookup, SandboxStdlibCacheDirEnv)
+	cgroupRoot := envValue(lookup, SandboxCgroupRootEnv)
 	kafkaConfig, err := loadKafkaConfig(lookup)
 	if err != nil {
 		return Config{}, err
@@ -123,11 +182,13 @@ func LoadFrom(lookup func(string) (string, bool)) (Config, error) {
 	return Config{
 		LogLevel:                 level,
 		ShutdownTimeout:          shutdownTimeout,
+		MaxConcurrentJobs:        maxConcurrentJobs,
 		IdempotencyMaxEntries:    idempotencyMaxEntries,
 		IdempotencyTTL:           idempotencyTTL,
 		MetricsAddr:              metricsAddr,
 		SandboxAllowHostFallback: allowHostFallback,
 		SandboxStdlibCacheDir:    stdlibCacheDir,
+		SandboxCgroupRoot:        cgroupRoot,
 		Kafka:                    kafkaConfig,
 	}, nil
 }
@@ -150,6 +211,32 @@ func loadKafkaConfig(lookup func(string) (string, bool)) (KafkaConfig, error) {
 		return KafkaConfig{}, err
 	}
 
+	tlsEnabled, err := parseOptionalBool(lookup, KafkaTLSEnabledEnv, false)
+	if err != nil {
+		return KafkaConfig{}, err
+	}
+	tlsInsecure, err := parseOptionalBool(lookup, KafkaTLSInsecureSkipVerifyEnv, false)
+	if err != nil {
+		return KafkaConfig{}, err
+	}
+	tlsCAFile := envValue(lookup, KafkaTLSCAFileEnv)
+
+	saslMech := strings.ToUpper(envValue(lookup, KafkaSASLMechanismEnv))
+	saslUser := envValue(lookup, KafkaSASLUsernameEnv)
+	saslPass, _ := lookup(KafkaSASLPasswordEnv)
+
+	saslCfg := KafkaSASLConfig{
+		Mechanism: saslMech,
+		Username:  saslUser,
+		Password:  saslPass,
+	}
+	if err := saslCfg.Validate(); err != nil {
+		return KafkaConfig{}, err
+	}
+	if !tlsEnabled && (tlsCAFile != "" || tlsInsecure) {
+		return KafkaConfig{}, fmt.Errorf("invalid %s: TLS CA file or insecure skip verify requires %s=true", KafkaTLSEnabledEnv, KafkaTLSEnabledEnv)
+	}
+
 	return KafkaConfig{
 		Brokers:         slices.Clone(brokers),
 		GroupID:         envValue(lookup, KafkaGroupIDEnv),
@@ -157,6 +244,12 @@ func loadKafkaConfig(lookup func(string) (string, bool)) (KafkaConfig, error) {
 		ResultTopic:     envValue(lookup, KafkaResultTopicEnv),
 		QuarantineTopic: envValue(lookup, KafkaQuarantineTopicEnv),
 		RetryBackoff:    backoff,
+		TLS: KafkaTLSConfig{
+			Enabled:            tlsEnabled,
+			CAFile:             tlsCAFile,
+			InsecureSkipVerify: tlsInsecure,
+		},
+		SASL: saslCfg,
 	}, nil
 }
 

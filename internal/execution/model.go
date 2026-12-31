@@ -3,8 +3,81 @@ package execution
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
+	"unicode/utf8"
 )
+
+// Supported execution runtimes and grader modes (Execution Contract V1.1).
+const (
+	RuntimeGo         = "go"
+	RuntimePython     = "python"
+	RuntimeJavaScript = "javascript"
+	RuntimeSQL        = "sql"
+
+	GraderModeGoTest         = "go_test"
+	GraderModePythonUnittest = "python_unittest"
+	GraderModeNodeTest       = "node_test"
+	GraderModeSQLAssert      = "sql_assert"
+
+	ExecutionModeGraded     = "graded"
+	ExecutionModeScratchpad = "scratchpad"
+
+	MaxStdinBytes = 16 << 10 // 16,384 UTF-8 bytes (scratchpad-only)
+)
+
+// ValidExecutionMode reports whether mode is empty (defaults to graded) or a
+// supported execution mode ("graded" | "scratchpad").
+func ValidExecutionMode(mode string) bool {
+	return mode == "" || mode == ExecutionModeGraded || mode == ExecutionModeScratchpad
+}
+
+// ValidRuntimeModePair reports whether (runtime, mode) is an allowed
+// Execution Contract V1.1 runtime/grader pairing.
+func ValidRuntimeModePair(runtime, mode string) bool {
+	switch runtime {
+	case RuntimeGo:
+		return mode == GraderModeGoTest
+	case RuntimePython:
+		return mode == GraderModePythonUnittest
+	case RuntimeJavaScript:
+		return mode == GraderModeNodeTest
+	case RuntimeSQL:
+		return mode == GraderModeSQLAssert
+	default:
+		return false
+	}
+}
+
+// IsForbiddenLearnerTestFile reports whether a learner source file path uses a
+// grader/test/fixture filename pattern that could tamper with test discovery,
+// database initialization, or grading across Go, Python, JavaScript, and SQL.
+func IsForbiddenLearnerTestFile(filePath string) bool {
+	base := path.Base(strings.ReplaceAll(filePath, "\\", "/"))
+	lower := strings.ToLower(base)
+	switch {
+	case strings.HasSuffix(lower, "_test.go"):
+		return true
+	case strings.HasPrefix(lower, "test_") && strings.HasSuffix(lower, ".py"):
+		return true
+	case strings.HasSuffix(lower, "_test.py"):
+		return true
+	case strings.HasSuffix(lower, ".test.js"),
+		strings.HasSuffix(lower, ".spec.js"),
+		strings.HasSuffix(lower, ".test.mjs"),
+		strings.HasSuffix(lower, ".spec.mjs"),
+		strings.HasSuffix(lower, ".test.cjs"),
+		strings.HasSuffix(lower, ".spec.cjs"):
+		return true
+	case lower == "schema.sql",
+		lower == "seed.sql",
+		lower == "tests.sql",
+		lower == "assertions.json":
+		return true
+	default:
+		return false
+	}
+}
 
 // SourceFile represents a named UTF-8 file in a job workspace or test suite.
 type SourceFile struct {
@@ -36,9 +109,24 @@ type Job struct {
 	ExerciseID      string
 	ExerciseVersion string
 	Runtime         string
+	ExecutionMode   string
+	Stdin           string
 	SourceFiles     []SourceFile
 	GraderSpec      GraderSpec
 	Limits          Limits
+}
+
+// EffectiveExecutionMode returns the normalized execution mode ("graded" when omitted).
+func (j Job) EffectiveExecutionMode() string {
+	if j.ExecutionMode == "" {
+		return ExecutionModeGraded
+	}
+	return j.ExecutionMode
+}
+
+// IsScratchpad reports whether the job runs in ungraded scratchpad mode.
+func (j Job) IsScratchpad() bool {
+	return j.ExecutionMode == ExecutionModeScratchpad
 }
 
 func (j Job) Validate() error {
@@ -51,7 +139,24 @@ func (j Job) Validate() error {
 	if strings.TrimSpace(j.Runtime) == "" {
 		return fmt.Errorf("runtime is required")
 	}
+	if !ValidExecutionMode(j.ExecutionMode) {
+		return fmt.Errorf("unsupported execution_mode %q", j.ExecutionMode)
+	}
+	if j.Stdin != "" {
+		if !j.IsScratchpad() {
+			return fmt.Errorf("stdin is only allowed when execution_mode is %q", ExecutionModeScratchpad)
+		}
+		if !utf8.ValidString(j.Stdin) {
+			return fmt.Errorf("stdin must be valid UTF-8")
+		}
+		if len(j.Stdin) > MaxStdinBytes {
+			return fmt.Errorf("stdin exceeds %d UTF-8 bytes", MaxStdinBytes)
+		}
+	}
 	if len(j.SourceFiles) > 0 || len(j.GraderSpec.TestFiles) > 0 || j.GraderSpec.Mode != "" || j.GraderSpec.EntryPackage != "" {
+		if j.GraderSpec.Mode != "" && !ValidRuntimeModePair(j.Runtime, j.GraderSpec.Mode) {
+			return fmt.Errorf("invalid runtime/mode pair (%q, %q)", j.Runtime, j.GraderSpec.Mode)
+		}
 		if err := validateJobFiles(j.SourceFiles, j.GraderSpec.TestFiles); err != nil {
 			return err
 		}
@@ -67,6 +172,9 @@ func validateJobFiles(sourceFiles, testFiles []SourceFile) error {
 	for _, f := range sourceFiles {
 		if err := validateDomainFilePath(f.Path); err != nil {
 			return fmt.Errorf("invalid source file path %q: %w", f.Path, err)
+		}
+		if IsForbiddenLearnerTestFile(f.Path) {
+			return fmt.Errorf("source file path %q matches forbidden test filename pattern", f.Path)
 		}
 		if _, exists := seenSource[f.Path]; exists {
 			return fmt.Errorf("duplicate source file path %q", f.Path)
@@ -90,14 +198,17 @@ func validateJobFiles(sourceFiles, testFiles []SourceFile) error {
 	return nil
 }
 
-func validateDomainFilePath(path string) error {
-	if path == "" || strings.HasPrefix(path, "/") || strings.HasSuffix(path, "/") {
+func validateDomainFilePath(p string) error {
+	if !utf8.ValidString(p) {
+		return fmt.Errorf("path must be valid UTF-8")
+	}
+	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
 		return fmt.Errorf("path must be a non-empty relative path")
 	}
-	if strings.ContainsAny(path, "\\:\x00") {
+	if strings.ContainsAny(p, "\\:\x00") {
 		return fmt.Errorf("path contains forbidden character")
 	}
-	for _, seg := range strings.Split(path, "/") {
+	for _, seg := range strings.Split(p, "/") {
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("path contains forbidden segment %q", seg)
 		}

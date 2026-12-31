@@ -189,3 +189,66 @@ func TestLoadFromObservabilityAndSandboxSettings(t *testing.T) {
 		t.Errorf("SandboxStdlibCacheDir = %q", cfg.SandboxStdlibCacheDir)
 	}
 }
+
+func TestLoadFromEnterpriseDefaultsAndKafkaTLSSASL(t *testing.T) {
+	defaults, err := LoadFrom(func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("LoadFrom(defaults) error = %v", err)
+	}
+	if defaults.ShutdownTimeout != 35*time.Second {
+		t.Errorf("default ShutdownTimeout = %v, want 35s", defaults.ShutdownTimeout)
+	}
+	if defaults.MaxConcurrentJobs != 4 {
+		t.Errorf("default MaxConcurrentJobs = %d, want 4", defaults.MaxConcurrentJobs)
+	}
+
+	values := map[string]string{
+		MaxConcurrentJobsEnv:          "8",
+		SandboxCgroupRootEnv:          "/sys/fs/cgroup/engine-jobs",
+		KafkaBrokersEnv:               "redpanda:9092",
+		KafkaGroupIDEnv:               "stack-atlas-engine-workers",
+		KafkaRequestTopicEnv:          "execution.requested.v1",
+		KafkaResultTopicEnv:           "execution.result.v1",
+		KafkaQuarantineTopicEnv:       "execution.dlq.v1",
+		KafkaTLSEnabledEnv:            "true",
+		KafkaTLSCAFileEnv:             "/etc/certs/ca.pem",
+		KafkaTLSInsecureSkipVerifyEnv: "false",
+		KafkaSASLMechanismEnv:         "scram-sha-256",
+		KafkaSASLUsernameEnv:          "engine-svc",
+		KafkaSASLPasswordEnv:          "super-secret",
+	}
+	cfg, err := LoadFrom(func(k string) (string, bool) {
+		v, ok := values[k]
+		return v, ok
+	})
+	if err != nil {
+		t.Fatalf("LoadFrom(TLS+SASL) error = %v", err)
+	}
+	if cfg.MaxConcurrentJobs != 8 || cfg.SandboxCgroupRoot != "/sys/fs/cgroup/engine-jobs" {
+		t.Errorf("unexpected runtime settings: %+v", cfg)
+	}
+	if !cfg.Kafka.TLS.Enabled || cfg.Kafka.TLS.CAFile != "/etc/certs/ca.pem" {
+		t.Errorf("unexpected TLS config: %+v", cfg.Kafka.TLS)
+	}
+	if cfg.Kafka.SASL.Mechanism != "SCRAM-SHA-256" || cfg.Kafka.SASL.Username != "engine-svc" || cfg.Kafka.SASL.Password != "super-secret" {
+		t.Errorf("unexpected SASL config: %+v", cfg.Kafka.SASL)
+	}
+	if err := cfg.Kafka.Validate(); err != nil {
+		t.Fatalf("Kafka.Validate() error = %v", err)
+	}
+
+	for _, tc := range []map[string]string{
+		{KafkaSASLMechanismEnv: "GSSAPI", KafkaSASLUsernameEnv: "u", KafkaSASLPasswordEnv: "p"},
+		{KafkaSASLMechanismEnv: "PLAIN", KafkaSASLUsernameEnv: "u"},
+		{KafkaSASLUsernameEnv: "u", KafkaSASLPasswordEnv: "p"},
+		{KafkaTLSCAFileEnv: "/etc/ca.pem"},
+		{MaxConcurrentJobsEnv: "0"},
+	} {
+		if _, err := LoadFrom(func(k string) (string, bool) {
+			v, ok := tc[k]
+			return v, ok
+		}); err == nil {
+			t.Errorf("expected error for invalid config %+v", tc)
+		}
+	}
+}
